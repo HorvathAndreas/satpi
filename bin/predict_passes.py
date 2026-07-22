@@ -434,7 +434,7 @@ def main() -> int:
     observer = wgs84.latlon(
         qth["latitude"],
         qth["longitude"],
-        elevation_m=qth["altitude"],
+        elevation_m=qth["altitude_m"],
     )
 
     start_dt = datetime.now(timezone.utc)

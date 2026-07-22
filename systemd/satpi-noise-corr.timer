@@ -1,0 +1,10 @@
+[Unit]
+Description=SATPI noise/solar correlation — run every 10 minutes
+
+[Timer]
+OnCalendar=*-*-* *:00,10,20,30,40,50:00
+Persistent=true
+Unit=satpi-noise-corr.service
+
+[Install]
+WantedBy=timers.target

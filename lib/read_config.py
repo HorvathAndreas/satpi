@@ -74,6 +74,7 @@ KNOWN_KEYS: Dict[str, Set[str]] = {
         "elevation_band_4_max", "elevation_band_5_max",
         "output_dir",
     },
+    "loxone": {"enabled", "url", "username", "password", "solar_uuid", "brightness_uuid"},
     "noise_floor": {
         "measurement_duration", "schedule_minute",
         "center_freq", "bandwidth", "bin_size",
@@ -93,6 +94,7 @@ KNOWN_KEYS: Dict[str, Set[str]] = {
 SATELLITE_KEYS: Set[str] = {
     "enabled", "norad_id", "min_elevation_deg", "frequency", "bandwidth",
     "pipeline", "pass_direction", "pass_timeslot",
+    "decoder_pipeline", "decode_input_level", "success_dir_relpath",
 }
 
 VALID_DIRECTIONS: Set[str] = {
@@ -101,6 +103,7 @@ VALID_DIRECTIONS: Set[str] = {
     "west_to_east", "east_to_west",
     "southwest_to_northeast", "southeast_to_northwest",
     "northwest_to_southeast", "northeast_to_southwest",
+    "lateral",
 }
 
 VALID_TIMESLOTS_PRESETS: Set[str] = {"all", "day", "night"}
@@ -185,32 +188,46 @@ def read_config(path: str) -> Dict[str, Any]:
     _check_unknown_keys(parser, errors)
 
     cfg: Dict[str, Any] = {}
-    try:
-        cfg["station"] = _parse_station(parser)
-        cfg["qth"] = _parse_qth(parser, errors)
-        cfg["paths"] = _parse_paths(parser)
-        cfg["hardware"] = _parse_hardware(parser)
-        cfg["satellites"] = _parse_satellites(parser, errors)
-        cfg["scheduling"] = _parse_scheduling(parser, errors)
-        cfg["network"] = _parse_network(parser, errors)
-        cfg["decode"] = _parse_decode(parser)
-        cfg["database"] = _parse_database(parser)
-        cfg["plots"] = _parse_plots(parser)
-        cfg["copytarget"] = _parse_copytarget(parser)
-        cfg["notify"] = _parse_notify(parser)
-        cfg["systemd"] = _parse_systemd(parser)
-        cfg["testing"] = _parse_testing(parser)
-        cfg["reception_setup"] = _parse_reception_setup(parser)
-        cfg["optimize_reception"] = _parse_optimize_reception(parser)
-        if parser.has_section("noise_floor"):
+    _SECTION_PARSERS = [
+        ("station",              _parse_station,              []),
+        ("qth",                  _parse_qth,                  [errors]),
+        ("paths",                _parse_paths,                []),
+        ("hardware",             _parse_hardware,             []),
+        ("satellites",           _parse_satellites,           [errors]),
+        ("scheduling",           _parse_scheduling,           [errors]),
+        ("network",              _parse_network,              [errors]),
+        ("decode",               _parse_decode,               []),
+        ("database",             _parse_database,             []),
+        ("plots",                _parse_plots,                []),
+        ("copytarget",           _parse_copytarget,           []),
+        ("notify",               _parse_notify,               []),
+        ("systemd",              _parse_systemd,              []),
+        ("testing",              _parse_testing,              []),
+        ("reception_setup",      _parse_reception_setup,      []),
+        ("optimize_reception",   _parse_optimize_reception,   []),
+        ("processing_thresholds", _parse_processing_thresholds, [errors]),
+    ]
+    for key, fn, extra in _SECTION_PARSERS:
+        try:
+            cfg[key] = fn(parser, *extra)
+        except configparser.NoOptionError as e:
+            errors.append(f"[{key}] missing required option: {e}")
+        except configparser.NoSectionError as e:
+            errors.append(f"[{key}] missing required section: {e}")
+        except ValueError as e:
+            errors.append(f"[{key}] invalid value: {e}")
+
+    if parser.has_section("loxone"):
+        try:
+            cfg["loxone"] = _parse_loxone(parser)
+        except (configparser.NoOptionError, configparser.NoSectionError, ValueError) as e:
+            errors.append(f"[loxone]: {e}")
+
+    if parser.has_section("noise_floor"):
+        try:
             cfg["noise_floor"] = _parse_noise_floor(parser)
-        cfg["processing_thresholds"] = _parse_processing_thresholds(parser, errors)
-    except configparser.NoOptionError as e:
-        errors.append(f"Missing required option: {e}")
-    except configparser.NoSectionError as e:
-        errors.append(f"Missing required section: {e}")
-    except ValueError as e:
-        errors.append(f"Invalid value in config: {e}")
+        except (configparser.NoOptionError, configparser.NoSectionError, ValueError) as e:
+            errors.append(f"[noise_floor]: {e}")
 
     _validate_config(cfg, errors)
 
@@ -242,7 +259,7 @@ def _parse_qth(p: configparser.ConfigParser, errors: List[str]) -> Dict[str, Any
     if alt < -500 or alt > 9000:
         errors.append(f"qth.altitude_m {alt} looks implausible")
 
-    return {"latitude": lat, "longitude": lon, "altitude": alt}
+    return {"latitude": lat, "longitude": lon, "altitude_m": alt}
 
 
 def _parse_paths(p: configparser.ConfigParser) -> Dict[str, Any]:
@@ -331,7 +348,10 @@ def _parse_satellites(
                         if len(parts) == 2:
                             start_hm = int(parts[0])
                             end_hm = int(parts[1])
-                            if not (0 <= start_hm <= 2359 and 0 <= end_hm <= 2359):
+                            start_hh, start_mm = divmod(start_hm, 100)
+                            end_hh, end_mm = divmod(end_hm, 100)
+                            if not (0 <= start_hh <= 23 and 0 <= start_mm <= 59 and
+                                    0 <= end_hh <= 23 and 0 <= end_mm <= 59):
                                 errors.append(f"satellite '{name}': invalid pass_timeslot time range '{timeslot}'")
                                 timeslot = "all"
                         else:
@@ -348,6 +368,8 @@ def _parse_satellites(
             enabled = s.getboolean("enabled", fallback=True)
             min_elevation = s.getint("min_elevation_deg", fallback=0)
             norad_id = s.getint("norad_id", fallback=0)
+            if norad_id == 0:
+                errors.append(f"satellite '{name}': norad_id is missing or 0 (required for N2YO/GP_JSON TLE sources)")
 
             satellites.append({
                 "name": name,
@@ -505,26 +527,37 @@ def _parse_optimize_reception(p: configparser.ConfigParser) -> Dict[str, Any]:
     }
 
 
+def _parse_loxone(p: configparser.ConfigParser) -> Dict[str, Any]:
+    return {
+        "enabled":         p.getboolean("loxone", "enabled", fallback=False),
+        "url":             p.get("loxone", "url",             fallback="").strip(),
+        "username":        p.get("loxone", "username",        fallback="").strip(),
+        "password":        p.get("loxone", "password",        fallback="").strip(),
+        "solar_uuid":      p.get("loxone", "solar_uuid",      fallback="").strip(),
+        "brightness_uuid": p.get("loxone", "brightness_uuid", fallback="").strip(),
+    }
+
+
 def _parse_noise_floor(p: configparser.ConfigParser) -> Dict[str, Any]:
     # Parse center_freq, bandwidth, and bin_size with flexible units
     center_freq_hz = _parse_frequency(p.get("noise_floor", "center_freq", fallback="137.9 MHz"))
     bandwidth_hz = _parse_frequency(p.get("noise_floor", "bandwidth", fallback="0.4 MHz"))
-    bin_size_khz = _parse_frequency(p.get("noise_floor", "bin_size", fallback="10 kHz"))
+    bin_size_hz = _parse_frequency(p.get("noise_floor", "bin_size", fallback="10 kHz"))
 
     # Parse optional freq_start and freq_end if present
     freq_start = None
     freq_end = None
     if p.has_option("noise_floor", "freq_start"):
-        freq_start = _parse_frequency(p.get("noise_floor", "freq_start").strip())
+        freq_start = _parse_frequency(p.get("noise_floor", "freq_start"))
     if p.has_option("noise_floor", "freq_end"):
-        freq_end = _parse_frequency(p.get("noise_floor", "freq_end").strip())
+        freq_end = _parse_frequency(p.get("noise_floor", "freq_end"))
 
     return {
         "measurement_duration": p.getint("noise_floor", "measurement_duration", fallback=600),
         "schedule_minute": p.getint("noise_floor", "schedule_minute", fallback=0),
         "center_freq_hz": center_freq_hz,
         "bandwidth_hz": bandwidth_hz,
-        "bin_size_khz": bin_size_khz,
+        "bin_size_hz": bin_size_hz,
         "freq_start_hz": freq_start,
         "freq_end_hz": freq_end,
         "upload_enabled": p.getboolean("noise_floor", "upload_enabled", fallback=False),
@@ -689,8 +722,6 @@ EXAMPLES:
 
     try:
         cfg = read_config(config_path)
-        sys.path.insert(0, cfg["paths"]["lib_dir"])
-        from parse_frequency import parse_frequency
         if args.section:
             if args.key:
                 if args.section in cfg and isinstance(cfg[args.section], dict):

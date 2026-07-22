@@ -26,7 +26,6 @@ import os
 import subprocess
 import sys
 from contextlib import contextmanager
-from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional, Tuple
 
@@ -127,7 +126,17 @@ def _run_with_timeout(
 
     if proc.returncode != 0:
         logger.error("Command failed with rc=%s", proc.returncode)
-        if proc.stderr and proc.stderr.strip():
+        # When log_path is set, stderr is merged into the log file (proc.stderr is None).
+        # Read the tail of the log to surface the failure message.
+        if log_path and os.path.exists(log_path):
+            try:
+                with open(log_path, "r", encoding="utf-8", errors="replace") as _lf:
+                    tail = _lf.read()[-2000:]
+                if tail.strip():
+                    logger.error("Last output from %s:\n%s", log_path, tail)
+            except OSError:
+                pass
+        elif proc.stderr and proc.stderr.strip():
             logger.error("stderr: %s", proc.stderr.strip())
     else:
         logger.info("Command succeeded")
@@ -174,53 +183,34 @@ def load_pass_file(pass_dir: str) -> Optional[Dict[str, Any]]:
 
 # --- Postprocessing Steps ---------------------------------------------------
 
-def _resolve_decoder_pipeline(
-    config: Dict[str, Any],
-    reception_payload: Dict[str, Any],
-) -> str:
-    """Resolve the offline decoder pipeline ID for a recorded pass.
-
-    SatDump 1.2.x re-enters the SAME pipeline at a different input level for
-    offline replay (e.g. `satdump meteor_m2-x_lrpt cadu file.cadu out/`), so
-    the default is to reuse the live pipeline name. A per-satellite override
-    is still honored for unusual setups.
-
-    Order of precedence:
-      1. [satellite.<name>] decoder_pipeline = ...   (explicit override)
-      2. live pipeline name from reception.json      (SatDump's normal pattern)
-    """
-    live_pipeline = reception_payload.get("pipeline", "")
-    satellite = reception_payload.get("satellite", "")
-
-    sat_cfg = next(
+def _sat_cfg_for(config: Dict[str, Any], satellite: str) -> Dict[str, Any]:
+    return next(
         (s for s in config.get("satellites", []) if s.get("name") == satellite),
         {},
     )
+
+
+def _resolve_decoder_pipeline(
+    config: Dict[str, Any],
+    reception_payload: Dict[str, Any],
+    sat_cfg: Optional[Dict[str, Any]] = None,
+) -> str:
+    """Resolve the offline decoder pipeline ID for a recorded pass."""
+    live_pipeline = reception_payload.get("pipeline", "")
+    if sat_cfg is None:
+        sat_cfg = _sat_cfg_for(config, reception_payload.get("satellite", ""))
     override = sat_cfg.get("decoder_pipeline")
-    if override:
-        return str(override)
-    return str(live_pipeline)
+    return str(override) if override else str(live_pipeline)
 
 
 def _resolve_decode_input_level(
     config: Dict[str, Any],
     reception_payload: Dict[str, Any],
+    sat_cfg: Optional[Dict[str, Any]] = None,
 ) -> str:
-    """Resolve the input_level argument for SatDump's offline replay.
-
-    For LRPT/HRPT-style pipelines the intermediate SatDump writes during live
-    capture is `cadu`. Other pipelines may use `frames`, `soft_symbols`, etc.
-
-    Order of precedence:
-      1. [satellite.<name>] decode_input_level = ...
-      2. [decode] input_level = ...
-      3. "cadu"
-    """
-    satellite = reception_payload.get("satellite", "")
-    sat_cfg = next(
-        (s for s in config.get("satellites", []) if s.get("name") == satellite),
-        {},
-    )
+    """Resolve the input_level argument for SatDump's offline replay."""
+    if sat_cfg is None:
+        sat_cfg = _sat_cfg_for(config, reception_payload.get("satellite", ""))
     return str(
         sat_cfg.get("decode_input_level")
         or config.get("decode", {}).get("input_level", "cadu")
@@ -230,22 +220,11 @@ def _resolve_decode_input_level(
 def _resolve_success_dir_relpath(
     config: Dict[str, Any],
     reception_payload: Dict[str, Any],
+    sat_cfg: Optional[Dict[str, Any]] = None,
 ) -> str:
-    """Resolve the subdirectory name SatDump creates on a successful decode.
-
-    For METEOR LRPT this is `MSU-MR`; for NOAA HRPT it'd be `AVHRR`, etc. Used
-    to detect 'already decoded' so we can skip without --force-decode.
-
-    Order of precedence:
-      1. [satellite.<name>] success_dir_relpath = ...
-      2. [decode] success_dir_relpath = ...
-      3. ""  (no check; we then never auto-skip)
-    """
-    satellite = reception_payload.get("satellite", "")
-    sat_cfg = next(
-        (s for s in config.get("satellites", []) if s.get("name") == satellite),
-        {},
-    )
+    """Resolve the subdirectory name SatDump creates on a successful decode."""
+    if sat_cfg is None:
+        sat_cfg = _sat_cfg_for(config, reception_payload.get("satellite", ""))
     return str(
         sat_cfg.get("success_dir_relpath")
         or config.get("decode", {}).get("success_dir_relpath", "")
@@ -293,8 +272,11 @@ def decode_pass(
         )
         return False
 
+    # Resolve sat config once for all three lookups.
+    sat_cfg = _sat_cfg_for(config, reception_payload.get("satellite", ""))
+
     # Skip if already decoded (success_dir_relpath subdirectory present).
-    success_dir_relpath = _resolve_success_dir_relpath(config, reception_payload)
+    success_dir_relpath = _resolve_success_dir_relpath(config, reception_payload, sat_cfg)
     if success_dir_relpath:
         success_dir = os.path.join(pass_dir, success_dir_relpath)
         if os.path.isdir(success_dir) and not force:
@@ -304,8 +286,8 @@ def decode_pass(
             )
             return True
 
-    decoder_pipeline = _resolve_decoder_pipeline(config, reception_payload)
-    input_level = _resolve_decode_input_level(config, reception_payload)
+    decoder_pipeline = _resolve_decoder_pipeline(config, reception_payload, sat_cfg)
+    input_level = _resolve_decode_input_level(config, reception_payload, sat_cfg)
 
     logger.info(
         "Decoding %s with pipeline '%s' level=%s (input %.1f MB)",
@@ -743,21 +725,27 @@ def main() -> int:
 
             if decode_enabled:
                 logger.info("Step: Decode")
-                decode_pass(
+                if not decode_pass(
                     config,
                     pass_id,
                     pass_dir,
                     reception_payload,
                     force=args.force_decode,
-                )
+                ):
+                    logger.warning("Decode step failed for %s", pass_id)
+                    failed_count += 1
 
             if db_enabled:
                 logger.info("Step: DB Import")
-                import_to_db(config, pass_id)
+                if not import_to_db(config, pass_id):
+                    logger.warning("DB import failed for %s", pass_id)
+                    failed_count += 1
 
             if plots_enabled:
                 logger.info("Step: Plots")
-                generate_plots(config, pass_id)
+                if not generate_plots(config, pass_id):
+                    logger.warning("Plot generation failed for %s", pass_id)
+                    failed_count += 1
 
             if copy_enabled:
                 logger.info("Step: Copy")

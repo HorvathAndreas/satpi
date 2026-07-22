@@ -32,8 +32,6 @@ import requests
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 
-import sys
-from pathlib import Path
 sys.path.insert(0, str(Path(__file__).parent.parent / "lib"))
 from read_config import read_config, ConfigError
 
@@ -637,19 +635,24 @@ def main() -> int:
                 # Classic 3-line TLE text (Celestrak FORMAT=tle, or any other TXT source)
                 logger.info("Downloading from %s", tle_url)
                 download_tle(tle_url, tmp_file, tle_format)
-
-            sat_names = [s["name"] for s in satellites]
-            logger.info("Filtering satellites: %s", sat_names)
-            filter_tle(tmp_file, tle_file, sat_names)
-
-            logger.info("TLE update successful: %s", tle_file)
-            mirror_to_satdump(tle_file)
-            return 0
-
         except RuntimeError:
+            # Network/download failure — probe connectivity and try fallback.
             _fallback_after_failure(tle_file)
             mirror_to_satdump(tle_file)
             return 0  # fallback accepted
+
+        # Download succeeded; filtering is a local-only step — don't probe network on its failure.
+        sat_names = [s["name"] for s in satellites]
+        logger.info("Filtering satellites: %s", sat_names)
+        try:
+            filter_tle(tmp_file, tle_file, sat_names)
+        except RuntimeError as e:
+            logger.error("TLE filtering failed: %s", e)
+            return 1
+
+        logger.info("TLE update successful: %s", tle_file)
+        mirror_to_satdump(tle_file)
+        return 0
 
     except Exception as e:
         logger.exception("update_tle failed: %s", e)

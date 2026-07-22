@@ -220,7 +220,9 @@ def create_or_get_setup_id(conn: sqlite3.Connection, config: dict[str, Any]) -> 
         (setup_key,),
     ).fetchone()
 
-    return row[0] if row else 1
+    if not row:
+        raise RuntimeError(f"Failed to retrieve setup_id after INSERT for key {setup_key!r}")
+    return row[0]
 
 
 def load_json(path: str) -> dict[str, Any]:
@@ -255,6 +257,16 @@ def extract_pass_info(reception_data: dict[str, Any]) -> Tuple[str, str, str, st
             pass_start_time = parts[1].replace("-", ":")  # HH-MM-SS → HH:MM:SS
 
     return pass_id, pass_date, pass_start_time, satellite
+
+
+def _median(values: list) -> Optional[float]:
+    if not values:
+        return None
+    sorted_vals = sorted(values)
+    mid = len(sorted_vals) // 2
+    if len(sorted_vals) % 2 == 1:
+        return sorted_vals[mid]
+    return (sorted_vals[mid - 1] + sorted_vals[mid]) / 2
 
 
 def calculate_pass_metrics(samples: list[dict[str, Any]]) -> dict[str, Any]:
@@ -316,9 +328,19 @@ def calculate_pass_metrics(samples: list[dict[str, Any]]) -> dict[str, Any]:
             synced_samples.append(s)
             metrics["total_deframer_synced_seconds"] += 1
 
-            # Record first sync delay: number of samples before first SYNCED state
+            # Record first sync delay in seconds using sample timestamps
             if metrics["first_deframer_sync_delay_seconds"] is None:
-                metrics["first_deframer_sync_delay_seconds"] = idx
+                first_ts_str = samples[0].get("timestamp") if samples else None
+                sync_ts_str = s.get("timestamp")
+                if first_ts_str and sync_ts_str:
+                    try:
+                        t0 = datetime.fromisoformat(first_ts_str.replace("Z", "+00:00"))
+                        t1 = datetime.fromisoformat(sync_ts_str.replace("Z", "+00:00"))
+                        metrics["first_deframer_sync_delay_seconds"] = (t1 - t0).total_seconds()
+                    except (ValueError, TypeError):
+                        metrics["first_deframer_sync_delay_seconds"] = float(idx)
+                else:
+                    metrics["first_deframer_sync_delay_seconds"] = float(idx)
 
         # Count sync drops
         if was_synced and not is_synced:
@@ -328,29 +350,8 @@ def calculate_pass_metrics(samples: list[dict[str, Any]]) -> dict[str, Any]:
 
     # Calculate SNR/BER metrics from synced samples
     if synced_samples:
-        snr_values = []
-        ber_values = []
-        for s in synced_samples:
-            snr = float(s.get("snr_db", 0.0))
-            ber = float(s.get("ber", 0.0))
-            snr_values.append(snr)
-            ber_values.append(ber)
-
-        if snr_values:
-            snr_values.sort()
-            mid = len(snr_values) // 2
-            if len(snr_values) % 2 == 1:
-                metrics["median_snr_synced"] = snr_values[mid]
-            else:
-                metrics["median_snr_synced"] = (snr_values[mid - 1] + snr_values[mid]) / 2
-
-        if ber_values:
-            ber_values.sort()
-            mid = len(ber_values) // 2
-            if len(ber_values) % 2 == 1:
-                metrics["median_ber_synced"] = ber_values[mid]
-            else:
-                metrics["median_ber_synced"] = (ber_values[mid - 1] + ber_values[mid]) / 2
+        metrics["median_snr_synced"] = _median([float(s.get("snr_db", 0.0)) for s in synced_samples])
+        metrics["median_ber_synced"] = _median([float(s.get("ber", 0.0)) for s in synced_samples])
 
     # Calculate peak SNR from all samples
     peak_snr = None
@@ -415,9 +416,9 @@ def insert_pass(
             str(data.get("scheduled_end", "")),
             metrics["sample_count"],
             metrics["visible_sample_count"],
-            float(data.get("aos_azimuth_deg", 0.0)) if data.get("aos_azimuth_deg") else None,
+            float(data["aos_azimuth_deg"]) if data.get("aos_azimuth_deg") is not None else None,
             metrics["culmination_azimuth_deg"],
-            float(data.get("los_azimuth_deg", 0.0)) if data.get("los_azimuth_deg") else None,
+            float(data["los_azimuth_deg"]) if data.get("los_azimuth_deg") is not None else None,
             metrics["culmination_elevation_deg"],
             str(data.get("direction", "")),
             metrics["first_deframer_sync_delay_seconds"],
@@ -437,7 +438,7 @@ def insert_pass(
             detail_rows.append(
                 (
                     pass_id,
-                    str(s["timestamp"]),
+                    str(s.get("timestamp", "")),
                     float(s.get("snr_db", 0.0)),
                     float(s.get("peak_snr_db", 0.0)),
                     float(s.get("ber", 0.0)),
@@ -489,10 +490,9 @@ def resolve_input_files(args, output_dir: str) -> list[str]:
 
     if args.pass_id:
         reception_file = find_reception_file(args.pass_id, output_dir)
-        if reception_file and os.path.exists(reception_file):
+        if reception_file:
             return [reception_file]
-        else:
-            raise SystemExit(f"[import_to_db] ERROR: No reception.json found for pass_id: {args.pass_id}")
+        raise SystemExit(f"[import_to_db] ERROR: No reception.json found for pass_id: {args.pass_id}")
 
     raise SystemExit("Provide --pass-id or --all")
 
@@ -528,43 +528,55 @@ def main() -> int:
     conn = open_db(db_path)
     imported = 0
     skipped = 0
+    failed = 0
 
     try:
-        # Create or get setup_id from reception_setup configuration
         setup_id = create_or_get_setup_id(conn, config)
+    except Exception as e:
+        print(f"[import_to_db] ERROR setting up reception_setup: {e}")
+        conn.close()
+        return 1
 
-        for i, path in enumerate(input_files, 1):
-            if not os.path.exists(path):
-                print(f"[import_to_db] {i}/{total}: ERROR - File not found")
-                continue
+    for i, path in enumerate(input_files, 1):
+        if not os.path.exists(path):
+            print(f"[import_to_db] {i}/{total}: ERROR - File not found: {path}")
+            failed += 1
+            continue
 
+        try:
             data = load_json(path)
-            pass_id, pass_date, pass_start_time, satellite = extract_pass_info(data)
-            samples = data.get("samples", [])
-            sample_count = len(samples)
+        except (json.JSONDecodeError, OSError) as e:
+            print(f"[import_to_db] {i}/{total}: ERROR reading {path}: {e}")
+            failed += 1
+            continue
 
-            # Check if pass already exists
-            if pass_exists(conn, pass_id):
-                print(f"[import_to_db] {i}/{total}: {pass_id} {draw_progress_bar(sample_count, sample_count)} (duplicate)")
-                skipped += 1
-                continue
+        pass_id, _, _, _ = extract_pass_info(data)
+        samples = data.get("samples", [])
+        sample_count = len(samples)
 
-            # Show progress bar during import
+        if pass_exists(conn, pass_id):
+            print(f"[import_to_db] {i}/{total}: {pass_id} {draw_progress_bar(sample_count, sample_count)} (duplicate)")
+            skipped += 1
+            continue
+
+        try:
             insert_pass(conn, path, data, setup_id)
+            conn.commit()
             imported += 1
             print(f"[import_to_db] {i}/{total}: {pass_id} {draw_progress_bar(sample_count, sample_count)}")
+        except Exception as e:
+            conn.rollback()
+            print(f"[import_to_db] {i}/{total}: ERROR importing {pass_id}: {e}")
+            failed += 1
 
-        conn.commit()
-    except Exception as e:
-        print(f"[import_to_db] ERROR: {e}")
-        conn.rollback()
-        return 1
-    finally:
-        conn.close()
+    conn.close()
 
     print(f"[import_to_db] database: {db_path}")
     print(f"[import_to_db] imported: {imported}")
     print(f"[import_to_db] skipped (duplicates): {skipped}")
+    if failed:
+        print(f"[import_to_db] failed: {failed}")
+        return 1
     return 0
 
 

@@ -33,8 +33,6 @@ from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
-import sys
-from pathlib import Path
 sys.path.insert(0, str(Path(__file__).parent.parent / "lib"))
 from read_config import read_config, ConfigError
 
@@ -312,7 +310,6 @@ def _timer_content(service_name: str, p: Dict[str, Any]) -> str:
         "\n"
         "[Timer]\n"
         f"OnCalendar={systemd_time(p['scheduled_start_dt'])}\n"
-        "Persistent=true\n"
         f"Unit={service_name}\n"
         "\n"
         "[Install]\n"
@@ -342,12 +339,19 @@ def cleanup_existing_units(generated_units_dir: str) -> None:
                     sorted(glob.glob("/etc/systemd/system/satpi-pass-*.timer"))
 
     unit_names = [os.path.basename(p) for p in systemd_units]
+
+    # Determine active services once to avoid double-calling systemctl_is_active per pair.
+    active_services: set = set()
+    for unit in unit_names:
+        if unit.endswith(".service") and systemctl_is_active(unit):
+            active_services.add(unit)
+
     active_skipped: List[str] = []
 
     for unit in unit_names:
         # Never tear down a unit whose service is currently running.
-        service_unit = unit.replace(".timer", ".service")
-        if systemctl_is_active(service_unit):
+        service_unit = unit if unit.endswith(".service") else unit.replace(".timer", ".service")
+        if service_unit in active_services:
             logger.info("Leaving active unit in place: %s", service_unit)
             active_skipped.append(service_unit)
             if unit.endswith(".timer"):

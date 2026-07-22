@@ -10,11 +10,14 @@ Features
 	•	per-satellite configuration
 	•	Skyfield-based pass prediction
 	•	systemd-based scheduling
-	•	SatDump live reception and decode
+	•	SatDump live reception and offline decode
 	•	structured reception.json output per pass
 	•	automatic skyplot and timechart rendering
 	•	SQLite-based reception database
-	•	reception analysis and optimization tools
+	•	reception analysis and antenna-setup optimization tools
+	•	noise floor measurement, scheduling, and day/night analysis
+	•	broadband spectrum capture and plotting
+	•	decoded-image quality scoring
 	•	optional upload via rclone
 	•	optional notification via msmtp
 
@@ -72,26 +75,41 @@ Downloads fresh TLE data and filters it to the configured satellites.
 	2.	predict_passes.py
 Calculates upcoming passes for the configured ground station.
 	3.	schedule_passes.py
-Generates per-pass systemd service and timer units for all relevant future passes.
-	4.	receive_pass.py
-Executes one scheduled pass, starts SatDump, records structured reception data, imports metrics into SQLite, renders plots, decodes results, uploads output, and optionally sends a notification email.
-	5.	generate_refresh_units.py
+Generates per-pass systemd service and timer units for all relevant future passes. Each unit invokes receive_orchestrator.py with the pass-id.
+	4.	receive_orchestrator.py
+Runs the per-pass chain triggered by the generated timer: starts receive_pass.py, then hands off to post_processing.py.
+	5.	receive_pass.py
+Starts SatDump in live mode for the pass window and records structured reception data (SNR, BER, sync state, azimuth/elevation samples) into reception.json alongside the raw CADU stream.
+	6.	post_processing.py
+Decodes the CADU stream via SatDump, imports pass metrics into SQLite, renders plots, copies output, and optionally sends a notification email.
+	7.	generate_refresh_units.py
 Creates the higher-level refresh service and timer that periodically updates the overall planning state of the system.
 
 Project structure
 
 satpi/
 ├── bin/
-│   │   ├── generate_refresh_units.py
+│   ├── analyze_noise_floor.py
+│   ├── analyze_reception.py
+│   ├── broadband_spectrum.py
+│   ├── generate_refresh_units.py
 │   ├── import_to_db.py
 │   ├── init_reception_db.py
-│   │   ├── optimize_reception.py
-│   │   ├── plot_reception.py
+│   ├── measure_noise_floor.py
+│   ├── optimize_reception.py
+│   ├── plot_reception.py
+│   ├── post_processing.py
 │   ├── predict_passes.py
 │   ├── query_reception_db.py
+│   ├── receive_orchestrator.py
 │   ├── receive_pass.py
 │   ├── schedule_passes.py
+│   ├── test_reception.py
 │   └── update_tle.py
+├── lib/
+│   ├── parse_frequency.py
+│   ├── pass_sampler.py
+│   └── read_config.py
 ├── config/
 │   ├── config.ini
 │   └── config.example.ini
@@ -101,28 +119,37 @@ satpi/
 ├── logs/
 ├── results/
 │   ├── passes/
+│   ├── generated_units/
 │   ├── database/
-│   ├── optimization/
-│   ├── passes/
 │   ├── reports/
 │   └── tle/
 ├── scripts/
 │   └── install_base.sh
 ├── systemd/
 │   ├── satpi-refresh.service
-│   ├── satpi-refresh.timer
-│   └── generated/
+│   └── satpi-refresh.timer
 └── README.md
+
+Per-pass systemd units are generated into results/generated_units/ and linked into
+/etc/systemd/system/ by schedule_passes.py — they are not stored under systemd/.
 
 File overview
 
 lib/read_config.py
 
-Loads, parses, and validates the central config.ini file. It resolves relative project paths against paths.base_dir and converts configuration values into typed Python data structures.
+Loads, parses, and validates the central config.ini file. It resolves relative project paths against paths.base_dir and converts configuration values into typed Python data structures. Can also be run standalone (--section/--key) to inspect a resolved config value.
+
+lib/pass_sampler.py
+
+Library used by receive_pass.py. Parses SatDump's live status lines (SNR, BER, Viterbi/Deframer state) and pairs each sample with azimuth/elevation computed from the TLE and QTH for that instant.
+
+lib/parse_frequency.py
+
+Library used by read_config.py and several bin scripts. Parses human-readable frequency/bandwidth strings (e.g. "137.9 MHz", "1000 kHz") into integer Hz values.
 
 bin/update_tle.py
 
-Downloads current TLE data from the configured source and filters it so that only the satellites used by this installation remain in the local TLE file.
+Downloads current TLE data from the configured source (Celestrak GP JSON, Celestrak classic TXT, or N2YO JSON) and filters it so that only the satellites used by this installation remain in the local TLE file. Also mirrors the filtered TLE into SatDump's own config directory so SatDump does not fetch TLEs itself.
 
 bin/predict_passes.py
 
@@ -130,40 +157,66 @@ Calculates upcoming satellite passes for the configured ground station based on 
 
 bin/schedule_passes.py
 
-Reads the predicted pass data and generates one systemd service and one systemd timer for every future pass that should still be received.
+Reads the predicted pass data and generates one systemd service and one systemd timer for every future pass that should still be received. Each generated service invokes receive_orchestrator.py --pass-id <id>; pass metadata is also written as a JSON sidecar next to the units. Removes outdated/inactive units and warns on overlapping pass windows.
+
+bin/receive_orchestrator.py
+
+Single-pass workflow integrator, started by the per-pass systemd service. Looks up the pass-id in passes.json, runs receive_pass.py to capture it, then hands off to post_processing.py. Post-processing failure is non-fatal — the raw CADU is preserved on disk and can be reprocessed manually. Supports --testmode for an end-to-end smoke test using [testing] duration_seconds.
 
 bin/receive_pass.py
 
-Executes one scheduled pass from start to finish. It prepares the pass-specific output directory, starts SatDump, records structured reception data into reception.json, imports metrics into SQLite, renders plots via plot_reception.py, triggers decode, copies the results, and optionally sends a notification email.
+Captures one scheduled pass. Prepares the pass-specific output directory, starts SatDump in live mode for the pass window, records structured per-sample reception data (SNR, BER, Viterbi/Deframer state, azimuth/elevation) into reception.json, and saves the raw CADU stream. Does not decode, import, plot, or notify — that is post_processing.py's job. Supports --testmode (uses [testing] duration_seconds instead of the real pass duration).
+
+bin/post_processing.py
+
+Runs the configurable post-capture chain for one or more passes: offline SatDump decode of the CADU stream, SQLite import (import_to_db.py), plot rendering (plot_reception.py), rclone copy, and email notification. Each step can be forced on/off via --decode/--copy/--notify/--db/--plots, independent of the config.ini defaults. Accepts --pass-id, --reception-json, --pass-output-dir, or --last N to select passes, and --force-decode to redo decoding even if output already exists. Logs to post_processing.log inside the pass directory.
 
 bin/plot_reception.py
 
 Creates plots directly from the SQLite reception database.
-	•	with --pass-id, it generates a single-pass skyplot and timechart
-	•	without --pass-id, it generates a combined skyplot across all passes matching the selected filters
+	•	with --pass-id (or --date/--start-time/--satellite), it generates a single-pass skyplot, SNR timeline, and signal-state (Viterbi/Deframer) timeline
+	•	without a pass selector, it generates a combined skyplot across all passes matching the selected filters
 	•	filtering supports satellites and the reception setup fields stored in the database
 
 bin/init_reception_db.py
 
-Initializes the SQLite database schema used for reception history and analysis.
+Initializes or validates the SQLite database schema used for reception history and analysis (setup, pass_header, pass_detail tables). Supports --check (integrity check only), --reset (reinitialize, destructive), --backup (snapshot before reset), and --no-confirm.
 
 bin/import_to_db.py
 
-Imports pass-level metrics and setup information from reception.json into the SQLite reception database.
+Imports pass-level metrics and setup information from reception.json into the SQLite reception database. Derives culmination geometry, sync-state statistics, and median SNR/BER from the per-sample data. Accepts --pass-id for a single pass or --all to (re-)import every reception.json under the passes output directory.
 
 bin/query_reception_db.py
 
-Queries the SQLite reception database for analysis and reporting.
+Queries the SQLite reception database for analysis and reporting: --latest N, --satellite, --pass-id, or --similar-pass-id (geometrically similar passes by elevation/azimuth deltas). --columns {minimal|standard|all} and --show-setup control the output detail.
 
 bin/optimize_reception.py
 
-Analyzes recorded reception data from SQLite and compares geometrically similar passes to evaluate reception performance.
+Groups geometrically similar recorded passes and compares reception setups against each other to evaluate antenna/setup performance. Writes a JSON report and, unless --json-only is given, a landscape-A4 PDF with per-group skyplots (skip with --no-skyplots). Group size thresholds are set via --min-passes-per-group and --min-setups-per-group, with weighting and tolerance parameters read from [optimize_reception] in config.ini.
 
+bin/analyze_reception.py
 
+Scores the decoded image quality of a completed pass per channel (MSU-MR/LRPT or AVHRR/HRPT) using histogram statistics (stddev, range, channel spread), classifying it as good/fair/bad against the [processing_thresholds] config section. Takes a pass directory positionally (default: most recent) or --last N for a batch. Exit code encodes the verdict (0=good, 1=fair, 2=bad, 3=missing/error).
+
+bin/measure_noise_floor.py
+
+Measures the RF noise floor with rtl_power and stores results in results/database/noise_floor.db. Supports one-shot runs as well as several scheduling modes: fixed local times (--start-at), astronomical anchors (--anchor sunrise/sunset/noon/midnight, with --until/--until-anchor), and recurring intervals (--every/--count or the legacy --interval). Can stop conflicting pass timers first (--stop-timers) and can install/remove its own systemd timer (--install-timer/--remove-timer).
+
+bin/analyze_noise_floor.py
+
+Analyzes recorded noise floor measurements, correlates them with actual reception outcomes from reception.db, and renders an hourly profile, heatmap, timeline, and per-measurement waterfall plots plus a day/night comparison. Writes a JSON report and (unless --no-pdf) a PDF; --json-only skips plots and PDF entirely. Can optionally upload the report via rclone if configured.
+
+bin/broadband_spectrum.py
+
+Records a wideband RF spectrum with rtl_power over a user-specified frequency range (--fmin/--fmax) and renders it with band annotations (FM, aviation, METEOR, NOAA) and frequency markers. Mainly a diagnostic/site-survey tool, run manually.
+
+bin/test_reception.py
+
+Diagnostic tool that runs a short live SatDump capture with parameters (frequency, gain, sample rate, bandwidth, antenna, duration) taken from config.ini and overridable via CLI flags, for verifying hardware/antenna setup without going through the full pass pipeline.
 
 bin/generate_refresh_units.py
 
-Creates and enables the refresh service and timer that periodically run the higher-level planning chain.
+Creates and enables the refresh service and timer that periodically run the higher-level planning chain (update_tle.py → predict_passes.py → schedule_passes.py). Also installs a passwordless sudoers rule so the pipeline can manage its own systemd units.
 
 config/config.example.ini
 
@@ -185,9 +238,9 @@ systemd/satpi-refresh.timer
 
 Systemd timer that periodically triggers satpi-refresh.service.
 
-systemd/generated/
+results/generated_units/
 
-Contains the generated per-pass systemd service and timer files created by schedule_passes.py.
+Contains the generated per-pass systemd service and timer files and their JSON sidecar metadata, created by schedule_passes.py and linked into /etc/systemd/system/.
 
 Configuration
 
@@ -219,13 +272,13 @@ Before running satpi, at minimum you should review and adapt these settings in c
 	•	[satellite.*]
 	•	enabled
 	•	min_elevation_deg
-	•	frequency_hz
-	•	bandwidth_hz
+	•	frequency
+	•	bandwidth
 	•	pipeline
 	•	[copytarget]
 	•	enabled
 	•	rclone_remote
-	•	rclone_path
+	•	rclone_dir
 	•	[notify]
 	•	enabled
 	•	mail_to
@@ -234,6 +287,13 @@ Before running satpi, at minimum you should review and adapt these settings in c
 	•	service_user
 	•	[reception_setup]
 	•	antenna, SDR, feedline, host, and power-supply description fields should match your real setup
+
+Additional sections worth reviewing once the basic pipeline is running:
+	•	[decode] / [database] / [plots] — toggle the post_processing.py steps independently
+	•	[processing_thresholds] — scoring thresholds used by analyze_reception.py
+	•	[optimize_reception] — geometry tolerances and weighting used by optimize_reception.py
+	•	[noise_floor] — measurement window, schedule, and frequency used by measure_noise_floor.py / analyze_noise_floor.py
+	•	[testing] — duration_seconds used by --testmode smoke tests
 
 If you only want the basic reception pipeline first, the most important items are:
 	•	station and QTH
@@ -356,6 +416,38 @@ Run reception optimizer manually:
 
 python3 bin/optimize_reception.py --config config/config.ini
 
+Query the reception database:
+
+python3 bin/query_reception_db.py --latest 10
+
+Score a decoded pass's image quality:
+
+python3 bin/analyze_reception.py --last 1
+
+Reprocess a pass manually (e.g. after a failed post-processing step):
+
+python3 bin/post_processing.py --pass-id "2026-04-10_16-07-30_METEOR-M2_4" --decode --db --plots
+
+Run a single noise floor measurement:
+
+python3 bin/measure_noise_floor.py
+
+Analyze recorded noise floor data:
+
+python3 bin/analyze_noise_floor.py
+
+Capture a broadband spectrum survey:
+
+python3 bin/broadband_spectrum.py --fmin 80MHz --fmax 180MHz
+
+Smoke-test the full per-pass chain in about a minute:
+
+python3 bin/receive_orchestrator.py --pass-id "2026-04-10_16-07-30_METEOR-M2_4" --testmode
+
+Test live reception with the hardware directly:
+
+python3 bin/test_reception.py --duration 15
+
 
 Output
 
@@ -371,11 +463,11 @@ results/passes/2026-04-10_16-07-30_METEOR-M2_4/
 
 A pass directory may contain:
 	•	reception.json
-	•	skyplot_<pass_id>.png
-	•	timeseries_<pass_id>.png
-	•	.cadu
+	•	<pipeline>.cadu (raw CADU stream)
+	•	receive_pass.log, satdump_live.log, post_processing.log
+	•	<pass_id>_skyplot.png, <pass_id>_snr.png, <pass_id>_states.png
 	•	decoded image products
-	•	MSU-MR/
+	•	MSU-MR/ or AVHRR/
 	•	dataset.json
 	•	telemetry.json
 
@@ -394,6 +486,10 @@ Reception history and derived pass metrics are stored in:
 
 results/database/reception.db
 
+Noise floor measurements are stored separately in:
+
+results/database/noise_floor.db
+
 Reports and combined plots
 
 Combined plots and reports are written to:
@@ -407,9 +503,17 @@ Typical examples:
 
 Optimization output
 
-Optimizer reports are written to:
+optimize_reception.py writes its report into results/reports/ (configurable via [optimize_reception]):
+	•	similar-pass-groups-report.json
+	•	similar-pass-groups-report.pdf (unless --json-only)
+	•	group_skyplots/ (per-group skyplots, unless --no-skyplots)
 
-results/optimization/
+Noise floor output
+
+analyze_noise_floor.py writes into results/reports/ (configurable via --output-dir):
+	•	noise_floor_report.json / noise_floor_report.pdf
+	•	noise_hourly_profile.png, noise_heatmap.png, noise_timeline.png
+	•	waterfalls/waterfall_<n>_<timestamp>.png
 
 Runtime logs
 
@@ -443,7 +547,8 @@ Single-pass mode
 
 If --pass-id is given, the script creates:
 	•	one skyplot
-	•	one timechart
+	•	one SNR timeline
+	•	one signal-state (Viterbi/Deframer) timeline
 
 for exactly that pass.
 

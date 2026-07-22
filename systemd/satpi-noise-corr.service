@@ -1,0 +1,16 @@
+[Unit]
+Description=SATPI noise floor + solar correlation measurement (60s every 10min)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=andreas
+WorkingDirectory=/home/andreas/satpi
+ExecStart=/usr/bin/python3 /home/andreas/satpi/bin/measure_noise_floor.py \
+    --config /home/andreas/satpi/config/config.ini \
+    --duration 60 \
+    --freq-start 130 \
+    --freq-end 145 \
+    --gain 42.1 \
+    --label "corr_{time}"

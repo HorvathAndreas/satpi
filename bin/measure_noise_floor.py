@@ -294,14 +294,15 @@ def insert_measurement(db_path: str, meta: dict, samples: list[dict]) -> int:
             INSERT INTO noise_measurements
                 (timestamp_utc, host, sdr_device, antenna, gain,
                  freq_start_hz, freq_end_hz, bin_size_hz, duration_seconds,
-                 label, timers_stopped, created_at)
-            VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
+                 label, timers_stopped, solar_wm2, brightness_lux, created_at)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)
         """, (
             meta["timestamp_utc"], meta["host"], meta["sdr_device"],
             meta["antenna"], meta["gain"],
             meta["freq_start_hz"], meta["freq_end_hz"],
             meta["bin_size_hz"], meta["duration_seconds"],
             meta.get("label"), meta.get("timers_stopped"),
+            meta.get("solar_wm2"), meta.get("brightness_lux"),
             datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         ))
         measurement_id = cur.lastrowid
@@ -576,6 +577,37 @@ def detect_sdr_device() -> str:
 # ---------------------------------------------------------------------------
 # rtl_power runner
 # ---------------------------------------------------------------------------
+
+def _fetch_loxone_value(url: str, username: str, password: str, uuid: str) -> float | None:
+    """Fetch a single numeric value from Loxone Miniserver by UUID. Returns None on error."""
+    if not (url and username and uuid):
+        return None
+    try:
+        import urllib.request, base64
+        endpoint = f"{url}/jdev/sps/io/{uuid}/state"
+        req = urllib.request.Request(endpoint)
+        token = base64.b64encode(f"{username}:{password}".encode()).decode()
+        req.add_header("Authorization", f"Basic {token}")
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            import json as _json
+            data = _json.loads(resp.read())
+            return float(data["LL"]["value"])
+    except Exception as e:
+        logger.warning("Loxone fetch failed (uuid=%s): %s", uuid, e)
+        return None
+
+
+def fetch_loxone_values(loxone_cfg: dict) -> tuple[float | None, float | None]:
+    """Fetch solar irradiance (W/m²) and brightness (Lux) from Loxone. Returns (solar, brightness)."""
+    if not loxone_cfg.get("enabled"):
+        return None, None
+    url      = loxone_cfg.get("url", "").rstrip("/")
+    username = loxone_cfg.get("username", "")
+    password = loxone_cfg.get("password", "")
+    solar      = _fetch_loxone_value(url, username, password, loxone_cfg.get("solar_uuid", ""))
+    brightness = _fetch_loxone_value(url, username, password, loxone_cfg.get("brightness_uuid", ""))
+    return solar, brightness
+
 
 def run_rtl_power(
     freq_start_mhz: float,
@@ -889,6 +921,13 @@ def run_measurement(
     antenna  = config.get("reception_setup", {}).get("antenna_type", "")
     label    = label_override if label_override is not None else args.label
 
+    solar_wm2, brightness_lux = fetch_loxone_values(config.get("loxone", {}))
+    if solar_wm2 is not None:
+        logger.info("Loxone: solar=%.1f W/m²  brightness=%.0f lux",
+                    solar_wm2, brightness_lux if brightness_lux is not None else 0)
+    else:
+        logger.debug("Loxone values not available")
+
     # Check SatDump
     if check_satdump_running():
         logger.error("SatDump is currently running and holds the RTL-SDR. "
@@ -960,6 +999,8 @@ def run_measurement(
         "duration_seconds": args.duration,
         "label":            label,
         "timers_stopped":   json.dumps(stopped_timers) if stopped_timers else None,
+        "solar_wm2":        solar_wm2,
+        "brightness_lux":   brightness_lux,
     }
 
     if not args.dry_run:
@@ -1029,23 +1070,21 @@ def main() -> int:
 
     nf_cfg = config.get("noise_floor", {})
     if args.freq_start is None:
-        if nf_cfg.get("freq_start_mhz") is not None:
-            args.freq_start = nf_cfg["freq_start_mhz"]
+        if nf_cfg.get("freq_start_hz") is not None:
+            args.freq_start = nf_cfg["freq_start_hz"] / 1e6
         else:
-            half = nf_cfg.get("bandwidth_mhz", 0.4) / 2
-            args.freq_start = nf_cfg.get("center_freq_mhz", 137.9) - half
+            half_hz = nf_cfg.get("bandwidth_hz", 400_000) / 2
+            args.freq_start = (nf_cfg.get("center_freq_hz", 137_900_000) - half_hz) / 1e6
     if args.freq_end is None:
-        if nf_cfg.get("freq_end_mhz") is not None:
-            args.freq_end = nf_cfg["freq_end_mhz"]
+        if nf_cfg.get("freq_end_hz") is not None:
+            args.freq_end = nf_cfg["freq_end_hz"] / 1e6
         else:
-            half = nf_cfg.get("bandwidth_mhz", 0.4) / 2
-            args.freq_end = nf_cfg.get("center_freq_mhz", 137.9) + half
+            half_hz = nf_cfg.get("bandwidth_hz", 400_000) / 2
+            args.freq_end = (nf_cfg.get("center_freq_hz", 137_900_000) + half_hz) / 1e6
     if args.bin_size is None:
-        bin_size_str = nf_cfg.get("bin_size", "10 kHz")
-        bin_size_hz = parse_frequency(bin_size_str)
-        args.bin_size = bin_size_hz / 1000  # Convert to kHz for rest of script
-        logger.info("Frequency range: %.3f – %.3f MHz, bin size: %.1f kHz",
-            args.freq_start, args.freq_end, args.bin_size)
+        args.bin_size = nf_cfg.get("bin_size_hz", 10_000) / 1_000  # Hz → kHz
+    logger.info("Frequency range: %.3f – %.3f MHz, bin size: %.1f kHz",
+        args.freq_start, args.freq_end, args.bin_size)
 
     # ── Check if noise floor service is already running ───────────────────
     if is_noise_floor_service_running():

@@ -115,6 +115,11 @@ def calculate_duration_sec(start_iso: str, end_iso: str) -> int:
         end_dt = datetime.fromisoformat(end_str)
 
         duration = int((end_dt - start_dt).total_seconds())
+        if duration <= 0:
+            logger.warning(
+                "Non-positive pass duration %ds (start=%s end=%s), clamping to 60s",
+                duration, start_iso, end_iso,
+            )
         return max(duration, 60)
     except (ValueError, TypeError) as e:
         logger.warning("Failed to parse timestamps: %s", e)
@@ -145,7 +150,7 @@ def _make_sampler(
         qth = config.get("qth", {})
         qth_lat = float(qth.get("latitude", 0.0))
         qth_lon = float(qth.get("longitude", 0.0))
-        qth_alt = float(qth.get("altitude_m", 0.0))
+        qth_alt = float(qth.get("altitude_m", qth.get("altitude", 0.0)))
         tle_file = _resolve_tle_file(config)
         return PassSampler(satellite, tle_file, qth_lat, qth_lon, qth_alt)
     except Exception as e:
@@ -291,9 +296,15 @@ def receive_satellite_pass(
             sampler.stop()
             samples = sampler.samples
 
-        if timed_out or (rc is not None and rc != 0):
+        if timed_out:
+            logger.warning(
+                "satdump exceeded wall-clock budget and was terminated (rc=%s). "
+                "Checking for output data anyway...",
+                rc,
+            )
+        elif rc is not None and rc != 0:
             logger.error(
-                "satdump exited rc=%s (see %s for full output)",
+                "satdump exited with error rc=%s (see %s for full output)",
                 rc, satdump_log,
             )
             return False, None

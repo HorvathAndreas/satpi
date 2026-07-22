@@ -180,11 +180,11 @@ def backup_database(db_path: str) -> str:
 
     Returns: Path to backup file
     """
+    import shutil
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     backup_path = f"{db_path}.backup_{timestamp}"
     try:
-        with open(db_path, "rb") as src, open(backup_path, "wb") as dst:
-            dst.write(src.read())
+        shutil.copy2(db_path, backup_path)
         print(f"[init_reception_db] Backup created: {backup_path}")
         return backup_path
     except Exception as e:
@@ -199,26 +199,25 @@ def check_database(db_path: str) -> bool:
     """
     try:
         conn = sqlite3.connect(db_path)
-        cursor = conn.cursor()
+        try:
+            cursor = conn.cursor()
 
-        # Check if tables exist
-        cursor.execute(
-            "SELECT name FROM sqlite_master WHERE type='table' ORDER BY name"
-        )
-        tables = [row[0] for row in cursor.fetchall()]
-        expected_tables = {"setup", "pass_header", "pass_detail"}
+            cursor.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' ORDER BY name"
+            )
+            tables = [row[0] for row in cursor.fetchall()]
+            expected_tables = {"setup", "pass_header", "pass_detail"}
 
-        if not expected_tables.issubset(set(tables)):
-            print(f"[init_reception_db] ERROR: Missing tables. Found: {tables}")
-            return False
+            if not expected_tables.issubset(set(tables)):
+                print(f"[init_reception_db] ERROR: Missing tables. Found: {tables}")
+                return False
 
-        # Check pass_header row count
-        cursor.execute("SELECT COUNT(*) FROM pass_header")
-        pass_count = cursor.fetchone()[0]
-        print(f"[init_reception_db] Database is valid ({pass_count} passes imported)")
-
-        conn.close()
-        return True
+            cursor.execute("SELECT COUNT(*) FROM pass_header")
+            pass_count = cursor.fetchone()[0]
+            print(f"[init_reception_db] Database is valid ({pass_count} passes imported)")
+            return True
+        finally:
+            conn.close()
 
     except Exception as e:
         print(f"[init_reception_db] ERROR: Database check failed: {e}")
