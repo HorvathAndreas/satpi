@@ -310,6 +310,10 @@ def _timer_content(service_name: str, p: Dict[str, Any]) -> str:
         "\n"
         "[Timer]\n"
         f"OnCalendar={systemd_time(p['scheduled_start_dt'])}\n"
+        # systemd's default AccuracySec=1min lets the timer fire up to a
+        # minute late, rounded to the full minute — eating the pre_start
+        # buffer and colliding with other :00-aligned jobs (noise-corr).
+        "AccuracySec=1s\n"
         f"Unit={service_name}\n"
         "\n"
         "[Install]\n"
@@ -331,117 +335,169 @@ def write_file_atomic(path: str, content: str) -> None:
                 pass
 
 
-# --- Cleanup / create / enable ----------------------------------------------
+# --- Reconcile units ---------------------------------------------------------
+#
+# Instead of tearing down every satpi-pass unit and recreating it (which left
+# a ~15s window without any pass timer and logged "Unit to trigger vanished"
+# for every timer), compare the desired units with what is installed and only
+# touch the difference:
+#   - unchanged units stay as they are (timer keeps running),
+#   - new/changed units are written, linked and (re)started,
+#   - obsolete units are removed — timer first, then service.
+# New units are activated before obsolete ones are removed.
 
-def cleanup_existing_units(generated_units_dir: str) -> None:
-    # Find ALL satpi-pass-* units in /etc/systemd/system/, regardless of where their files are
-    systemd_units = sorted(glob.glob("/etc/systemd/system/satpi-pass-*.service")) + \
-                    sorted(glob.glob("/etc/systemd/system/satpi-pass-*.timer"))
+SYSTEMD_UNIT_DIR = "/etc/systemd/system"
+UNIT_PREFIX = "satpi-pass-"
 
-    unit_names = [os.path.basename(p) for p in systemd_units]
 
-    # Determine active services once to avoid double-calling systemctl_is_active per pair.
-    active_services: set = set()
-    for unit in unit_names:
-        if unit.endswith(".service") and systemctl_is_active(unit):
-            active_services.add(unit)
+def _read_text(path: str) -> Optional[str]:
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            return f.read()
+    except OSError:
+        return None
 
-    active_skipped: List[str] = []
 
-    for unit in unit_names:
-        # Never tear down a unit whose service is currently running.
-        service_unit = unit if unit.endswith(".service") else unit.replace(".timer", ".service")
-        if service_unit in active_services:
-            logger.info("Leaving active unit in place: %s", service_unit)
-            active_skipped.append(service_unit)
-            if unit.endswith(".timer"):
-                active_skipped.append(unit)
-            continue
+def _is_linked(unit_path: str) -> bool:
+    link = os.path.join(SYSTEMD_UNIT_DIR, os.path.basename(unit_path))
+    return os.path.islink(link) and os.path.realpath(link) == os.path.realpath(unit_path)
 
-        run(["sudo", "systemctl", "disable", "--now", unit], check=False)
-        run(["sudo", "systemctl", "reset-failed", unit], check=False)
 
-    # Unlink any stale symlinks from /etc/systemd/system/
-    for unit_file in systemd_units:
-        if os.path.islink(unit_file):
-            unit_name = os.path.basename(unit_file)
-            if unit_name not in active_skipped:
-                try:
-                    os.unlink(unit_file)
-                    logger.info("Removed stale symlink: %s", unit_file)
-                except OSError as e:
-                    logger.warning("Failed to remove symlink %s: %s", unit_file, e)
-
-    # Clean up sidecar files from generated_units_dir
-    for pass_file in glob.glob(os.path.join(generated_units_dir, "satpi-pass-*.pass.json")):
-        try:
-            os.remove(pass_file)
-            logger.info("Removed old pass sidecar: %s", pass_file)
-        except FileNotFoundError:
-            pass
-
-def create_units(
-    generated_units_dir: str,
-    receiver_script: str,
+def build_desired_units(
     future_passes: Sequence[Dict[str, Any]],
+    receiver_script: str,
     python_bin: str,
     base_dir: str,
     service_user: Optional[str],
-) -> List[Tuple[str, str, str, str]]:
-    created: List[Tuple[str, str, str, str]] = []
+) -> Dict[str, Dict[str, str]]:
+    """Map unit base name -> {"service": content, "timer": content}."""
+    desired: Dict[str, Dict[str, str]] = {}
     for p in future_passes:
-        base = make_unit_base_name(p)
-        service_name = f"{base}.service"
-        timer_name = f"{base}.timer"
-
-        service_path = os.path.join(generated_units_dir, service_name)
-        timer_path = os.path.join(generated_units_dir, timer_name)
-
-        # Extract pass-id from pass data
         pass_id = p.get("pass-id", "")
         if not pass_id:
             logger.warning("Pass missing pass-id, skipping: %s", p.get("satellite", "UNKNOWN"))
             continue
+        base = make_unit_base_name(p)
+        desired[base] = {
+            "service": _service_content(p, receiver_script, python_bin, base_dir, service_user, pass_id),
+            "timer": _timer_content(f"{base}.service", p),
+        }
+    return desired
 
-        write_file_atomic(
-            service_path,
-            _service_content(p, receiver_script, python_bin, base_dir, service_user, pass_id),
-        )
-        write_file_atomic(timer_path, _timer_content(service_name, p))
 
-        created.append((service_name, timer_name, service_path, timer_path))
-    return created
+def existing_unit_bases(generated_units_dir: str) -> set:
+    """Base names of all satpi-pass units, linked into systemd or lying in
+    generated_units_dir (including historic leftovers)."""
+    bases = set()
+    for d in (SYSTEMD_UNIT_DIR, generated_units_dir):
+        for ext in ("service", "timer"):
+            for path in glob.glob(os.path.join(d, f"{UNIT_PREFIX}*.{ext}")):
+                bases.add(os.path.basename(path)[: -(len(ext) + 1)])
+    return bases
 
-def link_and_enable_units(created_units: Sequence[Tuple[str, str, str, str]]) -> None:
-    if not created_units:
-        run(["sudo", "systemctl", "daemon-reload"])
-        return
 
-    # Link each unit individually to avoid the whole command failing if one already exists
-    linked_count = 0
-    for _, _, service_path, timer_path in created_units:
-        for path in [service_path, timer_path]:
-            # Use --force to overwrite existing symlinks from old path locations
-            result = run(["sudo", "systemctl", "link", "--force", path], check=False)
-            if result.returncode == 0:
-                linked_count += 1
-            else:
+def remove_unit_pair(base: str, generated_units_dir: str) -> bool:
+    """Remove one pass's timer+service. Returns False if left in place
+    because its service is running."""
+    service, timer = f"{base}.service", f"{base}.timer"
+    if systemctl_is_active(service):
+        logger.info("Leaving running pass unit in place: %s", service)
+        return False
+
+    # Stop (timer before service, while both are still loaded — avoids
+    # "Unit to trigger vanished" / result 'resources'), clear any failed
+    # state, and only then remove the links.
+    linked = [u for u in (timer, service)
+              if os.path.lexists(os.path.join(SYSTEMD_UNIT_DIR, u))]
+    if linked:
+        run(["sudo", "systemctl", "stop", *linked], check=False)
+        run(["sudo", "systemctl", "reset-failed", *linked], check=False)
+        run(["sudo", "systemctl", "disable", *linked], check=False)
+
+    for name in (timer, service, f"{base}.pass.json"):
+        try:
+            os.remove(os.path.join(generated_units_dir, name))
+        except FileNotFoundError:
+            pass
+        except OSError as e:
+            logger.warning("Could not remove %s: %s", name, e)
+    return True
+
+
+def reconcile_units(
+    desired: Dict[str, Dict[str, str]],
+    generated_units_dir: str,
+) -> Dict[str, int]:
+    existing = existing_unit_bases(generated_units_dir)
+    new: List[str] = []
+    changed: List[str] = []
+    unchanged: List[str] = []
+    running: List[str] = []
+
+    for base in sorted(desired):
+        content = desired[base]
+        svc_path = os.path.join(generated_units_dir, f"{base}.service")
+        tmr_path = os.path.join(generated_units_dir, f"{base}.timer")
+
+        if base in existing and systemctl_is_active(f"{base}.service"):
+            logger.info("Pass in progress, not touching: %s", base)
+            running.append(base)
+            continue
+
+        if (
+            _read_text(svc_path) == content["service"]
+            and _read_text(tmr_path) == content["timer"]
+            and _is_linked(svc_path)
+            and _is_linked(tmr_path)
+        ):
+            unchanged.append(base)
+            continue
+
+        (changed if base in existing else new).append(base)
+        write_file_atomic(svc_path, content["service"])
+        write_file_atomic(tmr_path, content["timer"])
+
+    # Link + activate new/changed units before removing anything.
+    to_activate = new + changed
+    for base in to_activate:
+        for ext in ("service", "timer"):
+            path = os.path.join(generated_units_dir, f"{base}.{ext}")
+            if run(["sudo", "systemctl", "link", "--force", path], check=False).returncode != 0:
                 logger.warning("Failed to link %s", path)
+    if to_activate:
+        run(["sudo", "systemctl", "daemon-reload"])
+    for base in new:
+        run(["sudo", "systemctl", "enable", "--now", f"{base}.timer"], check=False)
+    for base in changed:
+        run(["sudo", "systemctl", "enable", f"{base}.timer"], check=False)
+        # restart so a changed OnCalendar/AccuracySec takes effect
+        run(["sudo", "systemctl", "restart", f"{base}.timer"], check=False)
+    for base in unchanged:
+        if not systemctl_is_active(f"{base}.timer"):
+            logger.info("Restarting inactive timer: %s.timer", base)
+            run(["sudo", "systemctl", "start", f"{base}.timer"], check=False)
 
-    if linked_count == 0:
-        logger.error("No units were successfully linked")
-        raise RuntimeError("Failed to link any systemd units")
+    removed = 0
+    for base in sorted(existing - set(desired)):
+        if remove_unit_pair(base, generated_units_dir):
+            removed += 1
 
-    # Reload daemon
-    run(["sudo", "systemctl", "daemon-reload"])
+    # Legacy sidecars from the old protocol.
+    for path in glob.glob(os.path.join(generated_units_dir, f"{UNIT_PREFIX}*.pass.json")):
+        try:
+            os.remove(path)
+        except OSError:
+            pass
 
-    # Enable and start timers
-    for _, _, _, timer_path in created_units:
-        timer_name = Path(timer_path).name
-        run(["sudo", "systemctl", "enable", timer_name], check=False)
-        run(["sudo", "systemctl", "start", timer_name], check=False)
-
-    logger.info("Linked and started %d timer/service pairs", len(created_units))
+    stats = {
+        "new": len(new), "changed": len(changed), "unchanged": len(unchanged),
+        "running": len(running), "removed": removed,
+    }
+    logger.info(
+        "Units: %(new)d new, %(changed)d changed, %(unchanged)d unchanged, "
+        "%(running)d running, %(removed)d removed", stats,
+    )
+    return stats
 
 # --- Main --------------------------------------------------------------------
 
@@ -549,26 +605,11 @@ def main() -> int:
 
     warn_on_overlaps(future)
 
+    desired = build_desired_units(future, receiver_script, python_bin, str(base_dir), service_user)
     try:
-        cleanup_existing_units(generated_units_dir)
-    except subprocess.TimeoutExpired as e:
-        logger.error("systemctl timed out during cleanup: %s", e)
-        return 1
-
-    if not future:
-        logger.info("No future passes to schedule")
-        run(["sudo", "systemctl", "daemon-reload"], check=False)
-        return 0
-
-    created = create_units(
-        generated_units_dir, receiver_script, future, python_bin, base_dir, service_user,
-    )
-    logger.info("Created %d timer/service pairs", len(created))
-
-    try:
-        link_and_enable_units(created)
+        reconcile_units(desired, generated_units_dir)
     except (RuntimeError, subprocess.TimeoutExpired) as e:
-        logger.error("Failed while enabling units: %s", e)
+        logger.error("Failed while reconciling units: %s", e)
         return 1
 
     logger.info("Scheduling complete")

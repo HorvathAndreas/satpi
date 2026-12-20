@@ -109,7 +109,8 @@ satpi/
 ├── lib/
 │   ├── parse_frequency.py
 │   ├── pass_sampler.py
-│   └── read_config.py
+│   ├── read_config.py
+│   └── sdr_lock.py
 ├── config/
 │   ├── config.ini
 │   └── config.example.ini
@@ -124,7 +125,8 @@ satpi/
 │   ├── reports/
 │   └── tle/
 ├── scripts/
-│   └── install_base.sh
+│   ├── install_base.sh
+│   └── thin_noise_floor_db.py
 ├── systemd/
 │   ├── satpi-refresh.service
 │   └── satpi-refresh.timer
@@ -138,6 +140,10 @@ File overview
 lib/read_config.py
 
 Loads, parses, and validates the central config.ini file. It resolves relative project paths against paths.base_dir and converts configuration values into typed Python data structures. Can also be run standalone (--section/--key) to inspect a resolved config value.
+
+lib/sdr_lock.py
+
+System-wide advisory lock (flock on /run/lock/satpi-sdr.lock) for exclusive RTL-SDR access. receive_pass.py waits up to 90 s for it before starting SatDump; measure_noise_floor.py skips a measurement if the lock is held. The kernel releases the lock when the holding process exits, so no stale locks remain.
 
 lib/pass_sampler.py
 
@@ -157,7 +163,7 @@ Calculates upcoming satellite passes for the configured ground station based on 
 
 bin/schedule_passes.py
 
-Reads the predicted pass data and generates one systemd service and one systemd timer for every future pass that should still be received. Each generated service invokes receive_orchestrator.py --pass-id <id>; pass metadata is also written as a JSON sidecar next to the units. Removes outdated/inactive units and warns on overlapping pass windows.
+Reads the predicted pass data and generates one systemd service and one systemd timer for every future pass that should still be received. Each generated service invokes receive_orchestrator.py --pass-id <id>; pass metadata is also written as a JSON sidecar next to the units. Reconciles instead of rebuilding: unchanged units are left alone (their timers keep running), only new or changed units are written and (re)started, and obsolete ones are removed timer-first — no window without pass timers, no "Unit to trigger vanished" errors. Units of a pass in progress are never touched. Timers use AccuracySec=1s so they fire on the second. Warns on overlapping pass windows.
 
 bin/receive_orchestrator.py
 
@@ -184,7 +190,7 @@ Initializes or validates the SQLite database schema used for reception history a
 
 bin/import_to_db.py
 
-Imports pass-level metrics and setup information from reception.json into the SQLite reception database. Derives culmination geometry, sync-state statistics, and median SNR/BER from the per-sample data. Accepts --pass-id for a single pass or --all to (re-)import every reception.json under the passes output directory.
+Imports pass-level metrics and setup information from reception.json into the SQLite reception database. Derives culmination geometry, sync-state statistics, and median SNR/BER from the per-sample data. Accepts --pass-id for a single pass or --all to import every reception.json under the passes output directory. Existing passes are skipped unless --replace is given (delete + re-insert, e.g. after a metric fix: import_to_db.py --all --replace). post_processing.py always imports with --replace, so a retried pass overwrites its earlier failed attempt. Failed receptions (reception_status = failed) are imported too, with an empty sample list.
 
 bin/query_reception_db.py
 
@@ -200,7 +206,7 @@ Scores the decoded image quality of a completed pass per channel (MSU-MR/LRPT or
 
 bin/measure_noise_floor.py
 
-Measures the RF noise floor with rtl_power and stores results in results/database/noise_floor.db. Supports one-shot runs as well as several scheduling modes: fixed local times (--start-at), astronomical anchors (--anchor sunrise/sunset/noon/midnight, with --until/--until-anchor), and recurring intervals (--every/--count or the legacy --interval). Can stop conflicting pass timers first (--stop-timers) and can install/remove its own systemd timer (--install-timer/--remove-timer).
+Measures the RF noise floor with rtl_power and stores results in results/database/noise_floor.db. Supports one-shot runs as well as several scheduling modes: fixed local times (--start-at), astronomical anchors (--anchor sunrise/sunset/noon/midnight, with --until/--until-anchor), and recurring intervals (--every/--count or the legacy --interval). Can stop conflicting pass timers first (--stop-timers) and can install/remove its own systemd timer (--install-timer/--remove-timer). By default each measurement is stored time-averaged (one value per frequency bin, arithmetic mean of the dBm values); --raw keeps every rtl_power sweep, e.g. for waterfall plots.
 
 bin/analyze_noise_floor.py
 
@@ -229,6 +235,10 @@ Active local configuration file used by the satpi scripts on a running system. T
 scripts/install_base.sh
 
 Interactive base installation script for Raspberry Pi OS. It installs required packages, applies base operating system settings, prepares the directory structure, and builds the required SatDump binary.
+
+scripts/thin_noise_floor_db.py
+
+One-off migration that converts an existing raw noise_floor.db into the time-averaged format (same as measure_noise_floor.py writes by default). Builds a new database next to the source and verifies it; the source is not modified.
 
 systemd/satpi-refresh.service
 
