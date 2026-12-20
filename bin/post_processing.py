@@ -467,7 +467,9 @@ def import_to_db(config: Dict[str, Any], pass_id: str) -> bool:
     python_bin = config.get("paths", {}).get("python_bin", "python3")
 
     rc = _run_with_timeout(
-        [python_bin, script, "--pass-id", pass_id],
+        # --replace: reception.json is the source of truth. If an earlier
+        # (failed) attempt of the same pass was imported, overwrite it.
+        [python_bin, script, "--pass-id", pass_id, "--replace"],
         timeout=DB_IMPORT_TIMEOUT_SECONDS,
         cwd=base_dir,
     )

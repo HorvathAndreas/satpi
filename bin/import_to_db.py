@@ -23,6 +23,7 @@ import sys
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Tuple, Optional
+import re
 
 sys.path.insert(0, str(Path(__file__).parent.parent / "lib"))
 from read_config import read_config, ConfigError
@@ -109,6 +110,12 @@ OUTPUT SUMMARY:
         "--all",
         action="store_true",
         help="Import all reception.json files from output_dir",
+    )
+    parser.add_argument(
+        "--replace",
+        action="store_true",
+        help="Re-import passes that already exist (delete + insert) instead of "
+             "skipping them as duplicates. Use after parser/metric fixes.",
     )
     return parser.parse_args()
 
@@ -269,6 +276,22 @@ def _median(values: list) -> Optional[float]:
     return (sorted_vals[mid - 1] + sorted_vals[mid]) / 2
 
 
+def _sample_interval_seconds(samples: list[dict[str, Any]]) -> float:
+    """Median spacing between consecutive sample timestamps (fallback 1.0s)."""
+    times = []
+    for s in samples:
+        ts = s.get("timestamp")
+        if not ts:
+            continue
+        try:
+            times.append(datetime.fromisoformat(str(ts).replace("Z", "+00:00")))
+        except ValueError:
+            continue
+    deltas = [(b - a).total_seconds() for a, b in zip(times, times[1:])]
+    deltas = [d for d in deltas if d > 0]
+    return _median(deltas) if deltas else 1.0
+
+
 def calculate_pass_metrics(samples: list[dict[str, Any]]) -> dict[str, Any]:
     """Calculate all pass metrics from sample data.
 
@@ -304,7 +327,7 @@ def calculate_pass_metrics(samples: list[dict[str, Any]]) -> dict[str, Any]:
     culmination_idx = None
 
     for i, s in enumerate(samples):
-        elevation = float(s.get("elevation_deg", -1.0))
+        elevation = _num(s.get("elevation_deg"), -1.0)
         if elevation >= 0:
             metrics["visible_sample_count"] += 1
             visible_samples.append(s)
@@ -314,19 +337,23 @@ def calculate_pass_metrics(samples: list[dict[str, Any]]) -> dict[str, Any]:
 
     if culmination_idx is not None and culmination_idx < len(samples):
         s = samples[culmination_idx]
-        metrics["culmination_azimuth_deg"] = float(s.get("azimuth_deg", 0.0))
-        metrics["culmination_elevation_deg"] = float(s.get("elevation_deg", 0.0))
+        metrics["culmination_azimuth_deg"] = _num(s.get("azimuth_deg"))
+        metrics["culmination_elevation_deg"] = _num(s.get("elevation_deg"))
+
+    # Sample spacing: SatDump reports roughly every 10s, not every second,
+    # so synced time = synced samples x median interval.
+    interval = _sample_interval_seconds(samples)
 
     # Calculate sync metrics
     synced_samples = []
     was_synced = False
     for idx, s in enumerate(samples):
-        deframer_state = str(s.get("deframer_state", "NOSYNC"))
+        deframer_state = clean_state(s.get("deframer_state"))
         is_synced = (deframer_state == "SYNCED")
 
         if is_synced:
             synced_samples.append(s)
-            metrics["total_deframer_synced_seconds"] += 1
+            metrics["total_deframer_synced_seconds"] += interval
 
             # Record first sync delay in seconds using sample timestamps
             if metrics["first_deframer_sync_delay_seconds"] is None:
@@ -350,19 +377,56 @@ def calculate_pass_metrics(samples: list[dict[str, Any]]) -> dict[str, Any]:
 
     # Calculate SNR/BER metrics from synced samples
     if synced_samples:
-        metrics["median_snr_synced"] = _median([float(s.get("snr_db", 0.0)) for s in synced_samples])
-        metrics["median_ber_synced"] = _median([float(s.get("ber", 0.0)) for s in synced_samples])
+        snrs = [v for v in (_num(s.get("snr_db"), None) for s in synced_samples) if v is not None]
+        bers = [v for v in (_num(s.get("ber"), None) for s in synced_samples) if v is not None]
+        if snrs:
+            metrics["median_snr_synced"] = _median(snrs)
+        if bers:
+            metrics["median_ber_synced"] = _median(bers)
 
     # Calculate peak SNR from all samples
     peak_snr = None
     for s in samples:
-        peak = float(s.get("peak_snr_db", 0.0))
+        peak = _num(s.get("peak_snr_db"), None)
+        if peak is None:
+            continue
         if peak_snr is None or peak > peak_snr:
             peak_snr = peak
     if peak_snr is not None:
         metrics["peak_snr_db"] = peak_snr
 
     return metrics
+
+
+_ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+
+
+def clean_state(value: Any, default: str = "NOSYNC") -> str:
+    """Normalize a Viterbi/Deframer state string from SatDump.
+
+    SatDump's live output contains ANSI escape sequences (e.g. 'SYNCED\x1b[M'),
+    which older reception.json files still carry. Strip them so comparisons
+    like == "SYNCED" work for old and new data alike."""
+    if value is None:
+        return default
+    cleaned = _ANSI_RE.sub("", str(value)).replace("\x1b", "").strip().upper()
+    return cleaned or default
+
+
+def _num(value: Any, default: Optional[float] = 0.0) -> Optional[float]:
+    """float() that tolerates None (NaN/inf were stored as null in JSON)."""
+    if value is None:
+        return default
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def delete_pass(conn: sqlite3.Connection, pass_id: str) -> None:
+    """Remove a pass (header + samples) so it can be re-imported."""
+    conn.execute("DELETE FROM pass_detail WHERE pass_id = ?", (pass_id,))
+    conn.execute("DELETE FROM pass_header WHERE pass_id = ?", (pass_id,))
 
 
 def pass_exists(conn: sqlite3.Connection, pass_id: str) -> bool:
@@ -439,13 +503,13 @@ def insert_pass(
                 (
                     pass_id,
                     str(s.get("timestamp", "")),
-                    float(s.get("snr_db", 0.0)),
-                    float(s.get("peak_snr_db", 0.0)),
-                    float(s.get("ber", 0.0)),
-                    str(s.get("viterbi_state", "NOSYNC")),
-                    str(s.get("deframer_state", "NOSYNC")),
-                    float(s.get("azimuth_deg", 0.0)),
-                    float(s.get("elevation_deg", 0.0)),
+                    _num(s.get("snr_db"), None),
+                    _num(s.get("peak_snr_db"), None),
+                    _num(s.get("ber"), None),
+                    clean_state(s.get("viterbi_state")),
+                    clean_state(s.get("deframer_state")),
+                    _num(s.get("azimuth_deg")),
+                    _num(s.get("elevation_deg")),
                 )
             )
 
@@ -554,7 +618,9 @@ def main() -> int:
         samples = data.get("samples", [])
         sample_count = len(samples)
 
-        if pass_exists(conn, pass_id):
+        if pass_exists(conn, pass_id) and args.replace:
+            delete_pass(conn, pass_id)
+        elif pass_exists(conn, pass_id):
             print(f"[import_to_db] {i}/{total}: {pass_id} {draw_progress_bar(sample_count, sample_count)} (duplicate)")
             skipped += 1
             continue

@@ -142,29 +142,34 @@ def receive_pass(
         description=f"receive_pass for {pass_data.get('satellite', 'UNKNOWN')}",
     )
 
+    # Resolve pass_output_dir — also on failure: receive_pass.py writes
+    # reception.json for failed attempts too, so they can still be imported.
+    pass_output_dir: Optional[str] = None
+    output_dir = config.get("paths", {}).get("output_dir", "")
+    if output_dir:
+        candidate = os.path.join(os.path.expanduser(output_dir), pass_id)
+        if os.path.isdir(candidate):
+            pass_output_dir = candidate
+        else:
+            logger.warning("Pass output directory does not exist: %s", candidate)
+
     if rc != 0:
         logger.error("receive_pass failed (rc=%s)", rc)
         if stderr.strip():
             logger.error("stderr: %s", stderr.strip())
-        return False, None
+        return False, pass_output_dir
 
-    # Resolve pass_output_dir for post_processing.
-    output_dir = config.get("paths", {}).get("output_dir", "")
-    if output_dir:
-        output_dir = os.path.expanduser(output_dir)
-        pass_output_dir = os.path.join(output_dir, pass_id)
-        if os.path.isdir(pass_output_dir):
-            logger.info("Pass output directory: %s", pass_output_dir)
-            return True, pass_output_dir
-        logger.warning("Pass output directory does not exist: %s", pass_output_dir)
-
-    logger.warning("Could not determine pass_output_dir")
-    return True, None
+    if pass_output_dir:
+        logger.info("Pass output directory: %s", pass_output_dir)
+    else:
+        logger.warning("Could not determine pass_output_dir")
+    return True, pass_output_dir
 
 
 def post_process_pass(
     config: Dict[str, Any],
     pass_output_dir: str,
+    db_only: bool = False,
 ) -> bool:
     """Run post_processing.py for the given pass output directory."""
     base_dir = str(Path(__file__).resolve().parent.parent)
@@ -177,6 +182,10 @@ def post_process_pass(
     python_bin = config.get("paths", {}).get("python_bin", "python3")
 
     cmd = [python_bin, script, "--pass-output-dir", pass_output_dir]
+    if db_only:
+        # Failed reception: record the attempt in the DB, nothing else.
+        cmd += ["--decode", "false", "--plots", "false",
+                "--copy", "false", "--notify", "false", "--db", "true"]
 
     rc, _stdout, stderr = run_subprocess(
         cmd,
@@ -257,6 +266,10 @@ def main() -> int:
     recv_ok, pass_output_dir = receive_pass(config, pass_data, testmode=args.testmode)
     if not recv_ok:
         logger.error("Pass reception failed")
+        if pass_output_dir and os.path.exists(os.path.join(pass_output_dir, "reception.json")):
+            logger.info("Importing telemetry of the failed attempt into the database")
+            if not post_process_pass(config, pass_output_dir, db_only=True):
+                logger.warning("DB import of failed attempt did not succeed")
         return 1
     logger.info("Pass reception completed successfully")
 

@@ -20,3 +20,4 @@ bin/output/
 /CLAUDE.md
 config/*.backup.*
 results/generated_units/
+*.save

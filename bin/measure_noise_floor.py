@@ -58,6 +58,7 @@ sys.path.insert(0, str(Path(__file__).parent.parent / "lib"))
 
 from parse_frequency import parse_frequency
 from read_config import read_config, ConfigError
+from sdr_lock import acquire_sdr_lock, release_sdr_lock, sdr_lock
 
 try:
     from zoneinfo import ZoneInfo
@@ -155,6 +156,10 @@ Label templates (used with --label):
                              "(default: measurement_duration from config.ini, fallback 600)")
     parser.add_argument("--gain", type=float, default=None,
                         help="SDR gain in dB (default: from config.ini)")
+    parser.add_argument("--raw", action="store_true",
+                        help="Store every rtl_power sweep (all time steps). Default: "
+                             "store one time-averaged value per frequency bin, which "
+                             "is ~6x smaller and gives identical per-measurement averages.")
     parser.add_argument("--label", default=None,
                         help="Label stored in the database. Supports placeholders: "
                              "{time}, {date}, {anchor}, {n}")
@@ -654,6 +659,26 @@ def run_rtl_power(
 # CSV parser
 # ---------------------------------------------------------------------------
 
+def aggregate_over_time(samples: list[dict]) -> list[dict]:
+    """Collapse all sweeps of one measurement to one value per frequency bin.
+
+    power_dbm is the arithmetic mean of the dBm values, so AVG(power_dbm)
+    over a measurement is exactly what it was with raw storage (every bin has
+    the same number of sweeps). sample_time_utc is the first sweep's time.
+    """
+    acc: dict[int, list] = {}
+    for s in samples:
+        a = acc.setdefault(s["frequency_hz"], [s["sample_time_utc"], 0.0, 0])
+        if s["sample_time_utc"] < a[0]:
+            a[0] = s["sample_time_utc"]
+        a[1] += s["power_dbm"]
+        a[2] += 1
+    return [
+        {"sample_time_utc": t, "frequency_hz": f, "power_dbm": total / n}
+        for f, (t, total, n) in sorted(acc.items())
+    ]
+
+
 def parse_rtl_power_csv(csv_path: str) -> list[dict]:
     """Parse rtl_power CSV into a list of {sample_time_utc, frequency_hz, power_dbm}."""
     samples = []
@@ -913,6 +938,35 @@ def run_measurement(
     sdr_device: str,
     label_override: str | None = None,
 ) -> bool:
+    """Take the shared SDR lock (non-blocking) and run one measurement.
+
+    If a satellite pass (receive_pass.py) or another measurement holds the
+    RTL-SDR, the measurement is skipped instead of racing for the device."""
+    lock_fd = None
+    if not args.dry_run:
+        try:
+            lock_fd = acquire_sdr_lock(timeout=0)
+            lock_busy = lock_fd is None
+        except OSError as e:
+            logger.warning("Could not open SDR lock file (%s) — continuing without lock", e)
+            lock_busy = False
+        if lock_busy:
+            logger.error("RTL-SDR is locked by another satpi process "
+                         "(satellite pass in progress?). Skipping measurement.")
+            return False
+    try:
+        return _run_measurement_locked(config, db_path, args, sdr_device, label_override)
+    finally:
+        release_sdr_lock(lock_fd)
+
+
+def _run_measurement_locked(
+    config: dict,
+    db_path: str,
+    args: argparse.Namespace,
+    sdr_device: str,
+    label_override: str | None = None,
+) -> bool:
     timestamp_utc = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     host     = config.get("station", {}).get("name") or socket.gethostname()
     gain     = args.gain if args.gain is not None else float(
@@ -985,6 +1039,9 @@ def run_measurement(
         logger.error("No samples parsed from %s", csv_path)
         return False
     logger.info("Parsed %d samples from CSV", len(samples))
+    if samples and not args.raw:
+        samples = aggregate_over_time(samples)
+        logger.info("Time-averaged to %d samples (one per frequency bin)", len(samples))
 
     # Insert into DB
     meta = {
@@ -1116,7 +1173,9 @@ def main() -> int:
     if not args.dry_run:
         init_db(db_path)
 
-    sdr_device = detect_sdr_device()
+    # rtl_test opens the dongle too, so probe it only while holding the lock.
+    with sdr_lock(timeout=0) as locked:
+        sdr_device = detect_sdr_device() if locked else "unknown (SDR busy)"
     logger.info("SDR device: %s", sdr_device)
 
     # ── Determine scheduling mode ─────────────────────────────────────────

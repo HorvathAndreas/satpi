@@ -26,15 +26,20 @@ import subprocess
 import sys
 import threading
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional
 
 sys.path.insert(0, str(Path(__file__).parent.parent / "lib"))
 from read_config import read_config, ConfigError
 from pass_sampler import PassSampler
+from sdr_lock import acquire_sdr_lock, release_sdr_lock
 
 logger = logging.getLogger("satpi.receive_pass")
+
+# A noise-floor measurement holds the SDR for ~60s; wait that long (plus
+# margin) for it to finish rather than failing the pass.
+SDR_LOCK_TIMEOUT = 90
 
 
 def setup_logger() -> None:
@@ -97,35 +102,6 @@ def find_pass_in_json(
     return None
 
 
-def calculate_duration_sec(start_iso: str, end_iso: str) -> int:
-    """Calculate duration in seconds from ISO format timestamps.
-
-    Args:
-        start_iso: Start time in ISO format (e.g., "2026-05-13T12:00:00Z")
-        end_iso: End time in ISO format (e.g., "2026-05-13T12:15:30Z")
-
-    Returns:
-        Duration in seconds
-    """
-    try:
-        start_str = start_iso.replace("Z", "+00:00")
-        end_str = end_iso.replace("Z", "+00:00")
-
-        start_dt = datetime.fromisoformat(start_str)
-        end_dt = datetime.fromisoformat(end_str)
-
-        duration = int((end_dt - start_dt).total_seconds())
-        if duration <= 0:
-            logger.warning(
-                "Non-positive pass duration %ds (start=%s end=%s), clamping to 60s",
-                duration, start_iso, end_iso,
-            )
-        return max(duration, 60)
-    except (ValueError, TypeError) as e:
-        logger.warning("Failed to parse timestamps: %s", e)
-        return 900
-
-
 def _resolve_tle_file(config: Dict[str, Any]) -> str:
     """Resolve absolute path to the TLE file from config.
 
@@ -158,6 +134,65 @@ def _make_sampler(
         return None
 
 
+def _parse_iso(ts: Optional[str]) -> Optional[datetime]:
+    if not ts:
+        return None
+    try:
+        return datetime.fromisoformat(ts.replace("Z", "+00:00"))
+    except (ValueError, TypeError):
+        return None
+
+
+def calculate_recording_window(
+    pass_data: Dict[str, Any],
+    pre_start_sec: int,
+    post_stop_sec: int,
+    now: Optional[datetime] = None,
+) -> tuple[int, Optional[datetime], Optional[datetime]]:
+    """Return (duration_sec, window_start, window_end) for the live capture.
+
+    The systemd timer fires at (AOS - pre_start). Recording must run until
+    (LOS + post_stop). The duration is measured from *now* rather than from
+    the nominal window start, so a late start (timer jitter, waiting for the
+    SDR lock) still ends at the right moment instead of cutting off LOS.
+    """
+    now = now or datetime.now(timezone.utc)
+    start_dt = _parse_iso(pass_data.get("start"))
+    end_dt = _parse_iso(pass_data.get("end"))
+    if start_dt is None or end_dt is None:
+        logger.warning("Failed to parse pass timestamps (start=%s end=%s), using 900s",
+                       pass_data.get("start"), pass_data.get("end"))
+        return 900, None, None
+
+    window_start = start_dt - timedelta(seconds=pre_start_sec)
+    window_end = end_dt + timedelta(seconds=post_stop_sec)
+    duration = int((window_end - now).total_seconds())
+    if duration < 60:
+        logger.warning(
+            "Only %ds left until window end %s — clamping to 60s",
+            duration, window_end.isoformat(),
+        )
+    return max(duration, 60), window_start, window_end
+
+
+def _iso(dt: Optional[datetime]) -> str:
+    return dt.astimezone(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z") if dt else ""
+
+
+def write_reception_json(pass_dir: str, reception_data: Dict[str, Any]) -> None:
+    reception_json = os.path.join(pass_dir, "reception.json")
+    try:
+        with open(reception_json, "w", encoding="utf-8") as f:
+            json.dump(reception_data, f, indent=2)
+        logger.info(
+            "Reception metadata saved: %s (%d samples, status=%s)",
+            reception_json, len(reception_data.get("samples", [])),
+            reception_data.get("reception_status"),
+        )
+    except (OSError, IOError) as e:
+        logger.warning("Could not save reception.json: %s", e)
+
+
 def receive_satellite_pass(
     config: Dict[str, Any],
     pass_data: Dict[str, Any],
@@ -168,10 +203,13 @@ def receive_satellite_pass(
 
     Performs *only* the live demodulation step (no offline decode — that
     runs in post_processing.py). While SatDump is running, a reader thread
-    mirrors its stdout/stderr to <pass_dir>/satdump_live.log and feeds each
+    appends its stdout/stderr to <pass_dir>/satdump_live.log and feeds each
     line into a PassSampler for SNR/BER/sync-state extraction. Az/el is
-    computed from TLE + QTH per sample. The final samples array lands in
-    reception.json so import_to_db.py and plot_reception.py can use it.
+    computed from TLE + QTH per sample.
+
+    reception.json is written in every case once the pass directory exists —
+    also when SatDump fails — with reception_status/satdump_rc/error, so a
+    failed pass still shows up in the database.
 
     Returns:
         (success: bool, output_dir: Optional[str])
@@ -180,134 +218,172 @@ def receive_satellite_pass(
     frequency_hz = pass_data.get("frequency_hz")
     bandwidth_hz = pass_data.get("bandwidth_hz")
     pipeline = pass_data.get("pipeline", "lrpt")
-    start_iso = pass_data.get("start")
-    end_iso = pass_data.get("end")
 
     if not frequency_hz:
         logger.error("No frequency specified for %s", satellite)
         return False, None
 
-    if testmode:
-        duration_sec = config.get("testing", {}).get("duration_seconds", 60)
-        logger.info("TEST MODE: Using configured duration of %d seconds", duration_sec)
-    else:
-        duration_sec = calculate_duration_sec(start_iso, end_iso)
+    scheduling = config.get("scheduling", {})
+    pre_start_sec = int(scheduling.get("pre_start", 120))
+    post_stop_sec = int(scheduling.get("post_stop", 120))
 
     # Create output directory
     output_dir = config.get("paths", {}).get("output_dir", "/tmp/satpi_output")
     output_dir = os.path.expanduser(output_dir)
-    os.makedirs(output_dir, exist_ok=True)
-
-    # Create pass-specific subdirectory using pass_id
     pass_dir = os.path.join(output_dir, pass_id)
     os.makedirs(pass_dir, exist_ok=True)
 
+    hardware = config.get("hardware", {})
+    source_id = hardware.get("source_id", "00000001")
+    gain = hardware.get("gain", 38.6)
+    sample_rate = hardware.get("sample_rate", 2.4e6)
+    bias_t = hardware.get("bias_t", True)
+
     # From here on out, mirror all log output into the pass directory.
     with _pass_log_file(pass_dir):
-        logger.info("Receiving %s (%s) for %d seconds", satellite, pass_id, duration_sec)
+        attempt_started = datetime.now(timezone.utc)
+        logger.info("=== Reception attempt for %s (%s) ===", satellite, pass_id)
         logger.info("Output directory: %s", pass_dir)
 
-        hardware = config.get("hardware", {})
-        source_id = hardware.get("source_id", "00000001")
-        gain = hardware.get("gain", 38.6)
-        sample_rate = hardware.get("sample_rate", 2.4e6)
-        bias_t = hardware.get("bias_t", True)
+        # Exclusive SDR access: wait for a running noise measurement (~60s)
+        # to finish instead of racing it for the USB device.
+        try:
+            lock_fd = acquire_sdr_lock(timeout=SDR_LOCK_TIMEOUT)
+            lock_error = None
+        except OSError as e:
+            lock_fd, lock_error = None, e
+        if lock_error is not None:
+            logger.warning("Could not open SDR lock file (%s) — continuing without lock", lock_error)
+        elif lock_fd is None:
+            logger.warning(
+                "RTL-SDR still locked after %ds — starting SatDump anyway",
+                SDR_LOCK_TIMEOUT,
+            )
+        else:
+            waited = (datetime.now(timezone.utc) - attempt_started).total_seconds()
+            logger.info("Acquired SDR lock (waited %.1fs)", waited)
 
-        # Live demod only — no --finish_processing, no decode in this process.
-        cmd = [
-            "satdump",
-            "live",
-            pipeline,
-            pass_dir,
-            "--source", "rtlsdr",
-            "--device-id", str(source_id),
-            "--samplerate", str(int(sample_rate)),
-            "--frequency", str(int(frequency_hz)),
-            "--gain", str(float(gain)),
-            "--timeout", str(duration_sec),
-        ]
-
-        if bias_t:
-            cmd.append("--bias-t")
-
-        if bandwidth_hz:
-            cmd.extend(["--bandwidth", str(int(bandwidth_hz))])
-
-        logger.info("Command: %s", " ".join(cmd))
-
-        sampler = _make_sampler(config, satellite)
-        samples: List[Dict[str, Any]] = []
-        satdump_log = os.path.join(pass_dir, "satdump_live.log")
-        rc: Optional[int] = None
-        timed_out = False
-
-        # We use Popen + a reader thread (rather than subprocess.run) so we
-        # can stream SatDump's output to BOTH the log file AND the sampler
-        # at the same time. capture_output=True would buffer everything
-        # in memory and we'd see the lines only after SatDump exits.
-        with open(satdump_log, "w", encoding="utf-8") as lf:
-            try:
-                proc = subprocess.Popen(
-                    cmd,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.STDOUT,
-                    text=True,
-                    bufsize=1,
+        try:
+            window_start = window_end = None
+            if testmode:
+                duration_sec = int(config.get("testing", {}).get("duration_seconds", 60))
+                logger.info("TEST MODE: Using configured duration of %d seconds", duration_sec)
+            else:
+                duration_sec, window_start, window_end = calculate_recording_window(
+                    pass_data, pre_start_sec, post_stop_sec,
                 )
-            except FileNotFoundError:
-                logger.error("satdump not found. Is it installed?")
-                return False, None
-            except Exception as e:
-                logger.error("Failed to launch satdump: %s", e)
-                return False, None
+                logger.info(
+                    "Recording window %s → %s (pre_start=%ds, post_stop=%ds)",
+                    _iso(window_start), _iso(window_end), pre_start_sec, post_stop_sec,
+                )
+            logger.info("Receiving %s for %d seconds", satellite, duration_sec)
 
-            def _reader() -> None:
+            # Live demod only — no --finish_processing, no decode in this process.
+            cmd = [
+                "satdump",
+                "live",
+                pipeline,
+                pass_dir,
+                "--source", "rtlsdr",
+                "--device-id", str(source_id),
+                "--samplerate", str(int(sample_rate)),
+                "--frequency", str(int(frequency_hz)),
+                "--gain", str(float(gain)),
+                "--timeout", str(duration_sec),
+            ]
+            if bias_t:
+                cmd.append("--bias-t")
+            if bandwidth_hz:
+                cmd.extend(["--bandwidth", str(int(bandwidth_hz))])
+
+            logger.info("Command: %s", " ".join(cmd))
+
+            sampler = _make_sampler(config, satellite)
+            samples: List[Dict[str, Any]] = []
+            satdump_log = os.path.join(pass_dir, "satdump_live.log")
+            rc: Optional[int] = None
+            timed_out = False
+            error: Optional[str] = None
+
+            # Append, never truncate: a retry of the same pass must not wipe
+            # the log of the previous attempt.
+            with open(satdump_log, "a", encoding="utf-8") as lf:
+                lf.write(
+                    f"\n===== satpi attempt {attempt_started.isoformat()} "
+                    f"duration={duration_sec}s =====\n"
+                )
+                lf.flush()
+                proc = None
                 try:
-                    assert proc.stdout is not None
-                    for line in proc.stdout:
-                        lf.write(line)
-                        lf.flush()
-                        if sampler is not None:
-                            sampler.feed_satdump_line(line)
-                except Exception as ex:
-                    logger.warning("Reader thread error: %s", ex)
+                    proc = subprocess.Popen(
+                        cmd,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.STDOUT,
+                        text=True,
+                        bufsize=1,
+                    )
+                except FileNotFoundError:
+                    error = "satdump not found. Is it installed?"
+                except Exception as e:
+                    error = f"Failed to launch satdump: {e}"
 
-            reader_thread = threading.Thread(target=_reader, daemon=True)
-            reader_thread.start()
+                if proc is not None:
+                    def _reader() -> None:
+                        try:
+                            assert proc.stdout is not None
+                            for line in proc.stdout:
+                                lf.write(line)
+                                lf.flush()
+                                if sampler is not None:
+                                    sampler.feed_satdump_line(line)
+                        except Exception as ex:
+                            logger.warning("Reader thread error: %s", ex)
 
-            # SatDump's own --timeout exits the pipeline cleanly. We add a
-            # generous wall-clock safety net on top in case it hangs.
-            try:
-                rc = proc.wait(timeout=duration_sec + 30)
-            except subprocess.TimeoutExpired:
-                logger.error("Reception exceeded wall-clock budget, terminating satdump")
-                proc.terminate()
-                try:
-                    rc = proc.wait(timeout=10)
-                except subprocess.TimeoutExpired:
-                    logger.error("SatDump did not respond to SIGTERM; sending SIGKILL")
-                    proc.kill()
-                    rc = proc.wait()
-                timed_out = True
+                    reader_thread = threading.Thread(target=_reader, daemon=True)
+                    reader_thread.start()
 
-            reader_thread.join(timeout=5)
+                    # SatDump's own --timeout exits the pipeline cleanly. We add a
+                    # generous wall-clock safety net on top in case it hangs.
+                    try:
+                        rc = proc.wait(timeout=duration_sec + 30)
+                    except subprocess.TimeoutExpired:
+                        logger.error("Reception exceeded wall-clock budget, terminating satdump")
+                        proc.terminate()
+                        try:
+                            rc = proc.wait(timeout=10)
+                        except subprocess.TimeoutExpired:
+                            logger.error("SatDump did not respond to SIGTERM; sending SIGKILL")
+                            proc.kill()
+                            rc = proc.wait()
+                        timed_out = True
+
+                    reader_thread.join(timeout=5)
+        finally:
+            release_sdr_lock(lock_fd)
 
         if sampler is not None:
             sampler.stop()
             samples = sampler.samples
 
-        if timed_out:
+        if error:
+            logger.error("%s", error)
+            status = "failed"
+        elif timed_out:
             logger.warning(
                 "satdump exceeded wall-clock budget and was terminated (rc=%s). "
                 "Checking for output data anyway...",
                 rc,
             )
+            status = "timeout"
         elif rc is not None and rc != 0:
+            error = f"satdump exited with rc={rc}"
             logger.error(
                 "satdump exited with error rc=%s (see %s for full output)",
                 rc, satdump_log,
             )
-            return False, None
+            status = "failed"
+        else:
+            status = "ok"
 
         # Capture CADU size for downstream consumers (post_processing decode).
         cadu_file = os.path.join(pass_dir, f"{pipeline}.cadu")
@@ -316,6 +392,10 @@ def receive_satellite_pass(
         reception_data = {
             "pass_id": pass_id,
             "timestamp": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+            "reception_status": status,
+            "satdump_rc": rc,
+            "error": error,
+            "attempt_started": attempt_started.isoformat().replace("+00:00", "Z"),
             "satellite": satellite,
             "pipeline": pipeline,
             "frequency_hz": frequency_hz,
@@ -331,34 +411,26 @@ def receive_satellite_pass(
             # Pass geometry and timing from passes.json (needed by import_to_db.py)
             "pass_start": pass_data.get("start", ""),
             "pass_end": pass_data.get("end", ""),
-            "scheduled_start": pass_data.get("start", ""),
-            "scheduled_end": pass_data.get("end", ""),
+            "scheduled_start": _iso(window_start) or pass_data.get("start", ""),
+            "scheduled_end": _iso(window_end) or pass_data.get("end", ""),
             "aos_azimuth_deg": pass_data.get("aos_azimuth_deg"),
             "los_azimuth_deg": pass_data.get("los_azimuth_deg"),
             "direction": pass_data.get("direction", ""),
             "samples": samples,
         }
+        write_reception_json(pass_dir, reception_data)
 
-        reception_json = os.path.join(pass_dir, "reception.json")
-        try:
-            with open(reception_json, "w", encoding="utf-8") as f:
-                json.dump(reception_data, f, indent=2)
-            logger.info(
-                "Reception metadata saved: %s (%d samples)",
-                reception_json, len(samples),
-            )
-        except (OSError, IOError) as e:
-            logger.warning("Could not save reception.json: %s", e)
+        if status == "failed":
+            return False, pass_dir
 
-        if os.path.isdir(pass_dir):
-            files = os.listdir(pass_dir)
-            logger.info("Generated %d file(s) in pass directory", len(files))
-            for f in sorted(files):
-                fpath = os.path.join(pass_dir, f)
-                if os.path.isfile(fpath):
-                    size_mb = os.path.getsize(fpath) / (1024 * 1024)
-                    if size_mb > 0.1:
-                        logger.info("  %s: %.2f MB", f, size_mb)
+        files = os.listdir(pass_dir)
+        logger.info("Generated %d file(s) in pass directory", len(files))
+        for f in sorted(files):
+            fpath = os.path.join(pass_dir, f)
+            if os.path.isfile(fpath):
+                size_mb = os.path.getsize(fpath) / (1024 * 1024)
+                if size_mb > 0.1:
+                    logger.info("  %s: %.2f MB", f, size_mb)
 
         if cadu_size_bytes == 0:
             logger.warning(

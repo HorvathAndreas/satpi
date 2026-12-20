@@ -49,6 +49,16 @@ _DEC_RE = re.compile(
 )
 
 
+# SatDump colours its console output and redraws status lines with ANSI
+# control sequences (e.g. "SYNCED\x1b[M"). Strip them before parsing, or the
+# captured states never compare equal to "SYNCED".
+_ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+
+
+def _strip_ansi(line: str) -> str:
+    return _ANSI_RE.sub("", line).replace("\x1b", "")
+
+
 def _parse_float(s: str) -> Optional[float]:
     """Float-parse that returns None for NaN/inf/garbage. SatDump prints
     'nan'/'inf' before signal lock; we store NULL in the DB instead."""
@@ -175,6 +185,7 @@ class PassSampler:
         the decoder line right after. Both share the same wall-clock timestamp.
         We accumulate them into one sample and flush on the decoder line.
         """
+        line = _strip_ansi(line)
         m = _SNR_RE.search(line)
         if m:
             # New tick: if the previous tick was missing its decoder line,
