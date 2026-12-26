@@ -79,6 +79,7 @@ KNOWN_KEYS: Dict[str, Set[str]] = {
         "freq_start", "freq_end",
         "upload_enabled", "rclone_remote", "rclone_path", "create_link",
     },
+    "iq_recording": {"enabled", "output_dir", "keep_days", "min_free_gb"},
     "processing_thresholds": {
         "score_fair", "score_good",
         "channel_stddev_fair", "channel_stddev_good",
@@ -239,6 +240,7 @@ def _parse_sections(
     optional_parsers = [
         ("loxone",      _parse_loxone),
         ("noise_floor", _parse_noise_floor),
+        ("iq_recording", _parse_iq_recording),
     ]
     for key, fn in optional_parsers:
         if not parser.has_section(key):
@@ -594,6 +596,18 @@ def _parse_noise_floor(p: configparser.ConfigParser) -> Dict[str, Any]:
         "rclone_remote": p.get("noise_floor", "rclone_remote", fallback=""),
         "rclone_path": p.get("noise_floor", "rclone_path", fallback=""),
         "create_link": p.getboolean("noise_floor", "create_link", fallback=False),
+    }
+
+
+def _parse_iq_recording(p: configparser.ConfigParser) -> Dict[str, Any]:
+    base_dir = os.path.abspath(os.path.expanduser(p.get("paths", "base_dir").strip()))
+    return {
+        "enabled": p.getboolean("iq_recording", "enabled", fallback=False),
+        "output_dir": _resolve_path(
+            base_dir, p.get("iq_recording", "output_dir", fallback="results/iq")
+        ),
+        "keep_days": p.getfloat("iq_recording", "keep_days", fallback=3.0),
+        "min_free_gb": p.getfloat("iq_recording", "min_free_gb", fallback=20.0),
     }
 
 

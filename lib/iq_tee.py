@@ -1,0 +1,301 @@
+#!/usr/bin/env python3
+"""satpi – iq_tee
+
+Record the raw IQ stream of a pass while SatDump demodulates it live.
+
+SatDump's "live" mode cannot write the baseband it is demodulating, and the
+dongle can only be opened by one process. IqTee therefore owns the dongle
+through rtl_sdr, writes every byte it delivers to a file, and at the same
+time serves the stream on a local TCP port speaking just enough of the
+rtl_tcp protocol for SatDump's "rtltcp" source to consume it.
+
+Tuning (frequency, sample rate, gain) is done by rtl_sdr; the control
+commands SatDump sends over the socket are read and discarded, so SatDump
+cannot retune the dongle behind the recording's back.
+
+The file is the primary consumer: it is written straight from the reader
+loop. The socket is fed through a bounded queue, so a slow or absent SatDump
+costs SatDump samples but never the recording.
+
+Output format: interleaved unsigned 8-bit I/Q ("cu8"), exactly as delivered
+by the RTL2832 — 2 bytes per sample.
+
+Author: Andreas Horvath
+Project: satpi
+"""
+
+from __future__ import annotations
+
+import fcntl
+import logging
+import os
+import queue
+import socket
+import struct
+import subprocess
+import threading
+import time
+from datetime import datetime, timezone
+from typing import Any, Dict, Optional
+
+logger = logging.getLogger("satpi.iq_tee")
+
+RTL_SDR_BLOCK_BYTES = 16 * 16384      # rtl_sdr default output block
+READ_CHUNK_BYTES = 1 << 18
+PIPE_BUFFER_BYTES = 1 << 20
+QUEUE_MAX_CHUNKS = 256                # ~14 s of 2.4 MS/s before SatDump loses data
+BYTES_PER_SAMPLE = 2
+F_SETPIPE_SZ = getattr(fcntl, "F_SETPIPE_SZ", 1031)
+
+
+class IqTee:
+    """rtl_sdr → (IQ file, rtl_tcp-compatible local socket)."""
+
+    def __init__(
+        self,
+        iq_path: str,
+        frequency_hz: int,
+        sample_rate: int,
+        gain: float,
+        device: str = "0",
+        rtl_sdr_log: Optional[str] = None,
+    ) -> None:
+        self.iq_path = iq_path
+        self.frequency_hz = int(frequency_hz)
+        self.sample_rate = int(sample_rate)
+        self.gain = float(gain)
+        self.device = str(device)
+        self.rtl_sdr_log = rtl_sdr_log
+
+        self.port: Optional[int] = None
+        self.first_chunk_utc: Optional[datetime] = None
+        self.last_chunk_utc: Optional[datetime] = None
+        self.bytes_written = 0
+        self.bytes_dropped_for_client = 0
+        self.write_error: Optional[str] = None
+
+        self._proc: Optional[subprocess.Popen] = None
+        self._log_fh = None
+        self._server: Optional[socket.socket] = None
+        self._client: Optional[socket.socket] = None
+        self._client_ready = threading.Event()
+        self._stop = threading.Event()
+        self._queue: "queue.Queue[Optional[bytes]]" = queue.Queue(maxsize=QUEUE_MAX_CHUNKS)
+        self._threads: list[threading.Thread] = []
+
+    # -- lifecycle -----------------------------------------------------------
+
+    def start(self, startup_wait: float = 3.0) -> bool:
+        """Start rtl_sdr and the local server. Returns False if no samples
+        arrive within *startup_wait* seconds (dongle busy, rtl_sdr missing…);
+        in that case everything is torn down again."""
+        os.makedirs(os.path.dirname(self.iq_path), exist_ok=True)
+
+        self._server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self._server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self._server.bind(("127.0.0.1", 0))
+        self._server.listen(1)
+        self.port = self._server.getsockname()[1]
+
+        cmd = [
+            "rtl_sdr",
+            "-d", self.device,
+            "-f", str(self.frequency_hz),
+            "-s", str(self.sample_rate),
+            "-g", str(self.gain),
+            "-",
+        ]
+        logger.info("IQ tee command: %s", " ".join(cmd))
+        try:
+            self._log_fh = open(self.rtl_sdr_log, "ab") if self.rtl_sdr_log else None
+            self._proc = subprocess.Popen(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=self._log_fh if self._log_fh else subprocess.DEVNULL,
+                bufsize=0,
+            )
+        except OSError as e:
+            logger.error("Could not start rtl_sdr: %s", e)
+            self.stop()
+            return False
+
+        try:
+            fcntl.fcntl(self._proc.stdout.fileno(), F_SETPIPE_SZ, PIPE_BUFFER_BYTES)
+        except OSError:
+            pass
+
+        for target in (self._read_loop, self._serve_loop):
+            t = threading.Thread(target=target, daemon=True)
+            t.start()
+            self._threads.append(t)
+
+        deadline = time.monotonic() + startup_wait
+        while time.monotonic() < deadline:
+            if self.bytes_written > 0:
+                return True
+            if self._proc.poll() is not None:
+                break
+            time.sleep(0.05)
+        if self.bytes_written > 0:
+            return True
+        logger.error(
+            "rtl_sdr delivered no samples within %.0fs (rc=%s)",
+            startup_wait, self._proc.poll(),
+        )
+        self.stop()
+        return False
+
+    def is_alive(self) -> bool:
+        return self._proc is not None and self._proc.poll() is None
+
+    def stop(self) -> None:
+        """Stop rtl_sdr and close file and sockets. Safe to call twice."""
+        self._stop.set()
+        if self._proc is not None and self._proc.poll() is None:
+            self._proc.terminate()
+            try:
+                self._proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                self._proc.kill()
+                self._proc.wait()
+        try:
+            self._queue.put_nowait(None)
+        except queue.Full:
+            pass
+        for s in (self._client, self._server):
+            if s is not None:
+                try:
+                    s.close()
+                except OSError:
+                    pass
+        for t in self._threads:
+            t.join(timeout=5)
+        self._threads = []
+        if self._log_fh is not None:
+            self._log_fh.close()
+            self._log_fh = None
+
+    def metadata(self) -> Dict[str, Any]:
+        """Describe the recording (for the JSON sidecar / reception.json)."""
+        def iso(dt: Optional[datetime]) -> Optional[str]:
+            return dt.isoformat().replace("+00:00", "Z") if dt else None
+
+        return {
+            "iq_file": self.iq_path,
+            "format": "cu8",
+            "bytes_per_sample": BYTES_PER_SAMPLE,
+            "sample_rate": self.sample_rate,
+            "frequency_hz": self.frequency_hz,
+            "gain": self.gain,
+            "device": self.device,
+            "size_bytes": self.bytes_written,
+            "samples": self.bytes_written // BYTES_PER_SAMPLE,
+            # Wall-clock arrival of the first/last block in this process. The
+            # first sample was taken up to one block earlier than
+            # first_chunk_utc; align two stations by cross-correlation.
+            "first_chunk_utc": iso(self.first_chunk_utc),
+            "last_chunk_utc": iso(self.last_chunk_utc),
+            "block_bytes": RTL_SDR_BLOCK_BYTES,
+            "bytes_not_forwarded_to_satdump": self.bytes_dropped_for_client,
+            "write_error": self.write_error,
+        }
+
+    # -- threads -------------------------------------------------------------
+
+    def _read_loop(self) -> None:
+        assert self._proc is not None and self._proc.stdout is not None
+        fd = self._proc.stdout.fileno()
+        try:
+            with open(self.iq_path, "wb", buffering=0) as out:
+                while True:
+                    chunk = os.read(fd, READ_CHUNK_BYTES)
+                    if not chunk:
+                        break
+                    now = datetime.now(timezone.utc)
+                    if self.first_chunk_utc is None:
+                        self.first_chunk_utc = now
+                    self.last_chunk_utc = now
+
+                    if self.write_error is None:
+                        try:
+                            out.write(chunk)
+                            self.bytes_written += len(chunk)
+                        except OSError as e:
+                            # Disk full etc.: keep feeding SatDump regardless.
+                            self.write_error = str(e)
+                            logger.error("IQ file write failed, recording stops: %s", e)
+
+                    if self._client_ready.is_set():
+                        try:
+                            self._queue.put_nowait(chunk)
+                        except queue.Full:
+                            self.bytes_dropped_for_client += len(chunk)
+        except OSError as e:
+            self.write_error = self.write_error or str(e)
+            logger.error("IQ tee reader failed: %s", e)
+        finally:
+            try:
+                self._queue.put_nowait(None)
+            except queue.Full:
+                pass
+
+    def _serve_loop(self) -> None:
+        assert self._server is not None
+        try:
+            client, _ = self._server.accept()
+        except OSError:
+            return
+        self._client = client
+        try:
+            client.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            # rtl_tcp greeting: magic, tuner type (5 = R820T), gain count.
+            client.sendall(b"RTL0" + struct.pack(">II", 5, 29))
+            threading.Thread(target=self._drain_commands, args=(client,), daemon=True).start()
+            self._client_ready.set()
+            while True:
+                chunk = self._queue.get()
+                if chunk is None:
+                    break
+                client.sendall(chunk)
+        except OSError as e:
+            if not self._stop.is_set():
+                logger.warning("SatDump disconnected from IQ tee: %s", e)
+        finally:
+            self._client_ready.clear()
+            try:
+                client.close()
+            except OSError:
+                pass
+
+    @staticmethod
+    def _drain_commands(client: socket.socket) -> None:
+        """Read and discard rtl_tcp control commands sent by SatDump."""
+        try:
+            while client.recv(4096):
+                pass
+        except OSError:
+            pass
+
+
+def prune_old_recordings(iq_dir: str, keep_days: float) -> int:
+    """Delete IQ recordings (and their sidecars) older than *keep_days*.
+
+    Returns the number of bytes freed. keep_days <= 0 disables pruning.
+    """
+    if keep_days <= 0 or not os.path.isdir(iq_dir):
+        return 0
+    cutoff = time.time() - keep_days * 86400
+    freed = 0
+    for name in os.listdir(iq_dir):
+        if not name.endswith((".cu8", ".cu8.json")):
+            continue
+        path = os.path.join(iq_dir, name)
+        try:
+            st = os.stat(path)
+            if st.st_mtime < cutoff:
+                os.remove(path)
+                freed += st.st_size
+                logger.info("Pruned old IQ recording: %s", name)
+        except OSError as e:
+            logger.warning("Could not prune %s: %s", path, e)
+    return freed

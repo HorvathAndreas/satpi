@@ -21,3 +21,4 @@ bin/output/
 config/*.backup.*
 results/generated_units/
 *.save
+results/iq/

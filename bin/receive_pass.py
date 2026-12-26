@@ -22,6 +22,7 @@ import argparse
 import json
 import logging
 import os
+import shutil
 import subprocess
 import sys
 import threading
@@ -34,6 +35,7 @@ from read_config import read_config, ConfigError
 from log_setup import configure_logger, pass_log_file
 from pass_sampler import PassSampler
 from sdr_lock import acquire_sdr_lock, release_sdr_lock
+from iq_tee import IqTee, prune_old_recordings
 
 logger = logging.getLogger("satpi.receive_pass")
 
@@ -170,6 +172,95 @@ def write_reception_json(pass_dir: str, reception_data: Dict[str, Any]) -> None:
         logger.warning("Could not save reception.json: %s", e)
 
 
+def _start_iq_tee(
+    config: Dict[str, Any],
+    pass_id: str,
+    pass_dir: str,
+    frequency_hz: int,
+    sample_rate: float,
+    gain: float,
+    source_id: str,
+    bias_t: bool,
+) -> Optional[IqTee]:
+    """Start the IQ recording tee if [iq_recording] is enabled.
+
+    Returns None if recording is disabled or cannot be started; the caller
+    then lets SatDump open the dongle directly, so a recording problem never
+    costs the reception itself.
+    """
+    iq_cfg = config.get("iq_recording", {})
+    if not iq_cfg.get("enabled", False):
+        return None
+
+    iq_dir = iq_cfg.get("output_dir", "results/iq")
+    try:
+        os.makedirs(iq_dir, exist_ok=True)
+        prune_old_recordings(iq_dir, float(iq_cfg.get("keep_days", 3.0)))
+        free_gb = shutil.disk_usage(iq_dir).free / 1e9
+    except OSError as e:
+        logger.error("IQ recording disabled for this pass: %s", e)
+        return None
+    min_free_gb = float(iq_cfg.get("min_free_gb", 20.0))
+    if free_gb < min_free_gb:
+        logger.error(
+            "IQ recording skipped: only %.1f GB free in %s (min_free_gb=%.1f)",
+            free_gb, iq_dir, min_free_gb,
+        )
+        return None
+
+    if bias_t:
+        # rtl_sdr cannot switch the bias-T itself.
+        try:
+            subprocess.run(["rtl_biast", "-d", str(source_id), "-b", "1"],
+                           capture_output=True, timeout=10)
+        except (OSError, subprocess.TimeoutExpired) as e:
+            logger.warning("Could not enable bias-T via rtl_biast: %s", e)
+
+    station = str(config.get("station", {}).get("name", "satpi")).strip() or "satpi"
+    iq_path = os.path.join(iq_dir, f"{pass_id}_{station}.cu8")
+    tee = IqTee(
+        iq_path=iq_path,
+        frequency_hz=int(frequency_hz),
+        sample_rate=int(sample_rate),
+        gain=float(gain),
+        device=str(source_id),
+        rtl_sdr_log=os.path.join(pass_dir, "rtl_sdr.log"),
+    )
+    if not tee.start():
+        logger.error("IQ tee could not be started — falling back to direct SatDump reception")
+        return None
+    logger.info("Recording IQ to %s (%.1f GB free)", iq_path, free_gb)
+    return tee
+
+
+def _finish_iq_tee(
+    tee: IqTee, config: Dict[str, Any], pass_id: str, satellite: str,
+) -> Dict[str, Any]:
+    """Stop the tee and write the JSON sidecar next to the IQ file."""
+    tee.stop()
+    meta = tee.metadata()
+    meta.update({
+        "pass_id": pass_id,
+        "satellite": satellite,
+        "station": config.get("station", {}).get("name"),
+    })
+    try:
+        with open(tee.iq_path + ".json", "w", encoding="utf-8") as f:
+            json.dump(meta, f, indent=2)
+    except OSError as e:
+        logger.warning("Could not write IQ sidecar: %s", e)
+    logger.info(
+        "IQ recording finished: %.2f GB, %d samples, first chunk %s",
+        meta["size_bytes"] / 1e9, meta["samples"], meta["first_chunk_utc"],
+    )
+    if meta["bytes_not_forwarded_to_satdump"]:
+        logger.warning(
+            "%d bytes were recorded but not forwarded to SatDump (SatDump too slow)",
+            meta["bytes_not_forwarded_to_satdump"],
+        )
+    return meta
+
+
 def receive_satellite_pass(
     config: Dict[str, Any],
     pass_data: Dict[str, Any],
@@ -257,6 +348,7 @@ def receive_satellite_pass(
             waited = (datetime.now(timezone.utc) - attempt_started).total_seconds()
             logger.info("Acquired SDR lock (waited %.1fs)", waited)
 
+        iq_tee: Optional[IqTee] = None
         try:
             window_start = window_end = None
             if testmode:
@@ -272,21 +364,41 @@ def receive_satellite_pass(
                 )
             logger.info("Receiving %s for %d seconds", satellite, duration_sec)
 
+            # Optional raw IQ recording: the tee owns the dongle and serves
+            # the stream to SatDump over a local rtl_tcp-style socket.
+            iq_tee = _start_iq_tee(
+                config, pass_id, pass_dir, frequency_hz, sample_rate,
+                gain, source_id, bias_t,
+            )
+            # The dongle is only opened once the tee has started (or failed),
+            # so measure the remaining window again.
+            if iq_tee is not None and not testmode:
+                duration_sec, _, _ = calculate_recording_window(
+                    pass_data, pre_start_sec, post_stop_sec,
+                )
+
             # Live demod only — no --finish_processing, no decode in this process.
-            cmd = [
-                "satdump",
-                "live",
-                pipeline,
-                pass_dir,
-                "--source", "rtlsdr",
-                "--device-id", str(source_id),
+            cmd = ["satdump", "live", pipeline, pass_dir]
+            if iq_tee is not None:
+                cmd.extend([
+                    "--source", "rtltcp",
+                    "--ip_address", "127.0.0.1",
+                    "--port", str(iq_tee.port),
+                    "--gain", str(int(round(float(gain)))),
+                ])
+            else:
+                cmd.extend([
+                    "--source", "rtlsdr",
+                    "--device-id", str(source_id),
+                    "--gain", str(float(gain)),
+                ])
+                if bias_t:
+                    cmd.append("--bias-t")
+            cmd.extend([
                 "--samplerate", str(int(sample_rate)),
                 "--frequency", str(int(frequency_hz)),
-                "--gain", str(float(gain)),
                 "--timeout", str(duration_sec),
-            ]
-            if bias_t:
-                cmd.append("--bias-t")
+            ])
             if bandwidth_hz:
                 cmd.extend(["--bandwidth", str(int(bandwidth_hz))])
 
@@ -298,6 +410,7 @@ def receive_satellite_pass(
             rc: Optional[int] = None
             timed_out = False
             error: Optional[str] = None
+            iq_meta: Optional[Dict[str, Any]] = None
 
             # Append, never truncate: a retry of the same pass must not wipe
             # the log of the previous attempt.
@@ -353,7 +466,11 @@ def receive_satellite_pass(
 
                     reader_thread.join(timeout=5)
         finally:
-            release_sdr_lock(lock_fd)
+            try:
+                if iq_tee is not None:
+                    iq_meta = _finish_iq_tee(iq_tee, config, pass_id, satellite)
+            finally:
+                release_sdr_lock(lock_fd)
 
         if sampler is not None:
             sampler.stop()
@@ -402,6 +519,7 @@ def receive_satellite_pass(
             "source_id": source_id,
             "cadu_file": cadu_file if cadu_size_bytes > 0 else None,
             "cadu_size_bytes": cadu_size_bytes,
+            "iq_recording": iq_meta,
             # Pass geometry and timing from passes.json (needed by import_to_db.py)
             "pass_start": pass_data.get("start", ""),
             "pass_end": pass_data.get("end", ""),
