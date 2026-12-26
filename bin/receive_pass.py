@@ -204,6 +204,23 @@ def receive_satellite_pass(
     pre_start_sec = int(scheduling.get("pre_start", 120))
     post_stop_sec = int(scheduling.get("post_stop", 120))
 
+    # A timer can fire long after its pass: on a Pi without a working RTC the
+    # clock starts in the past after a power cycle and then jumps forward at
+    # the first NTP sync, which makes every timer in between elapse at once.
+    # Refuse before the pass directory exists, so that no empty recording and
+    # no reception.json end up in the database as a failed reception.
+    if not testmode:
+        end_dt = _parse_iso(pass_data.get("end"))
+        if end_dt is not None:
+            window_end = end_dt + timedelta(seconds=post_stop_sec)
+            late_sec = (datetime.now(timezone.utc) - window_end).total_seconds()
+            if late_sec >= 0:
+                logger.error(
+                    "Pass %s is already over (window ended %s, %.0fs ago) — not recording",
+                    pass_id, window_end.isoformat(), late_sec,
+                )
+                return False, None
+
     # Create output directory
     output_dir = config.get("paths", {}).get("output_dir", "/tmp/satpi_output")
     output_dir = os.path.expanduser(output_dir)
