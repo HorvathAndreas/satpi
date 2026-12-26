@@ -107,9 +107,11 @@ satpi/
 │   ├── test_reception.py
 │   └── update_tle.py
 ├── lib/
+│   ├── log_setup.py
 │   ├── parse_frequency.py
 │   ├── pass_sampler.py
 │   ├── read_config.py
+│   ├── satpi_util.py
 │   └── sdr_lock.py
 ├── config/
 │   ├── config.ini
@@ -153,6 +155,14 @@ lib/parse_frequency.py
 
 Library used by read_config.py and several bin scripts. Parses human-readable frequency/bandwidth strings (e.g. "137.9 MHz", "1000 kHz") into integer Hz values.
 
+lib/log_setup.py
+
+Library used by the bin scripts. Shared logging setup: one log format, stderr output and an optional (rotating) log file, plus the per-pass log file that receive_pass.py and post_processing.py write into each pass directory.
+
+lib/satpi_util.py
+
+Library with small helpers shared by several bin scripts: locating config.ini, UTC timestamp formatting and satellite-name normalization.
+
 bin/update_tle.py
 
 Downloads current TLE data from the configured source (Celestrak GP JSON, Celestrak classic TXT, or N2YO JSON) and filters it so that only the satellites used by this installation remain in the local TLE file. Also mirrors the filtered TLE into SatDump's own config directory so SatDump does not fetch TLEs itself.
@@ -163,7 +173,7 @@ Calculates upcoming satellite passes for the configured ground station based on 
 
 bin/schedule_passes.py
 
-Reads the predicted pass data and generates one systemd service and one systemd timer for every future pass that should still be received. Each generated service invokes receive_orchestrator.py --pass-id <id>; pass metadata is also written as a JSON sidecar next to the units. Reconciles instead of rebuilding: unchanged units are left alone (their timers keep running), only new or changed units are written and (re)started, and obsolete ones are removed timer-first — no window without pass timers, no "Unit to trigger vanished" errors. Units of a pass in progress are never touched. Timers use AccuracySec=1s so they fire on the second. Warns on overlapping pass windows.
+Reads the predicted pass data and generates one systemd service and one systemd timer for every future pass that should still be received. Each generated service invokes receive_orchestrator.py --pass-id <id>; the receiver looks the pass up in the pass file by that id. Reconciles instead of rebuilding: unchanged units are left alone (their timers keep running), only new or changed units are written and (re)started, and obsolete ones are removed timer-first — no window without pass timers, no "Unit to trigger vanished" errors. Units of a pass in progress are never touched. Timers use AccuracySec=1s so they fire on the second. Warns on overlapping pass windows.
 
 bin/receive_orchestrator.py
 
@@ -181,8 +191,7 @@ bin/plot_reception.py
 
 Creates plots directly from the SQLite reception database.
 	•	with --pass-id (or --date/--start-time/--satellite), it generates a single-pass skyplot, SNR timeline, and signal-state (Viterbi/Deframer) timeline
-	•	without a pass selector, it generates a combined skyplot across all passes matching the selected filters
-	•	filtering supports satellites and the reception setup fields stored in the database
+	•	with --pass-id-list (repeatable) and --output, it draws one combined skyplot of the listed passes, optionally highlighting one with --highlight-pass-id; optimize_reception.py uses this for its per-group skyplots
 
 bin/init_reception_db.py
 
@@ -210,7 +219,7 @@ Measures the RF noise floor with rtl_power and stores results in results/databas
 
 bin/analyze_noise_floor.py
 
-Analyzes recorded noise floor measurements, correlates them with actual reception outcomes from reception.db, and renders an hourly profile, heatmap, timeline, and per-measurement waterfall plots plus a day/night comparison. Writes a JSON report and (unless --no-pdf) a PDF; --json-only skips plots and PDF entirely. Can optionally upload the report via rclone if configured.
+Analyzes recorded noise floor measurements, correlates them with actual reception outcomes from reception.db, and renders an hourly profile, heatmap, timeline, and per-measurement waterfall plots plus a day/night comparison. Day and night are split by the actual sunrise and sunset at the QTH for each measurement (fixed 06–18 UTC only if the QTH has no coordinates or the ephemeris is unavailable). Writes a JSON report and (unless --no-pdf) a PDF; --json-only skips plots and PDF entirely. Can optionally upload the report via rclone if configured.
 
 bin/broadband_spectrum.py
 
@@ -250,7 +259,7 @@ Systemd timer that periodically triggers satpi-refresh.service.
 
 results/generated_units/
 
-Contains the generated per-pass systemd service and timer files and their JSON sidecar metadata, created by schedule_passes.py and linked into /etc/systemd/system/.
+Contains the generated per-pass systemd service and timer files, created by schedule_passes.py and linked into /etc/systemd/system/.
 
 Configuration
 

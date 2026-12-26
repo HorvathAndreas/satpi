@@ -20,15 +20,16 @@ import os
 import sys
 import argparse
 from datetime import datetime, timedelta, timezone
-from logging.handlers import RotatingFileHandler
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence
 
 from skyfield.api import Loader, wgs84
 from skyfield.sgp4lib import EarthSatellite
 
 sys.path.insert(0, str(Path(__file__).parent.parent / "lib"))
 from read_config import read_config, ConfigError
+from log_setup import configure_logger
+from satpi_util import isoformat_utc, normalize_sat_name
 
 # --- Constants ---------------------------------------------------------------
 
@@ -47,39 +48,14 @@ logger = logging.getLogger("satpi.predict")
 # --- Logging -----------------------------------------------------------------
 
 def setup_logging(log_dir: str) -> None:
-    os.makedirs(log_dir, exist_ok=True)
-    log_file = os.path.join(log_dir, "predict_passes.log")
-
-    logger.setLevel(logging.INFO)
-    logger.handlers.clear()
-
-    formatter = logging.Formatter("%(asctime)s [%(levelname)s] %(message)s")
-
-    file_handler = RotatingFileHandler(
-        log_file, maxBytes=LOG_MAX_BYTES, backupCount=LOG_BACKUP_COUNT
+    configure_logger(
+        logger,
+        log_file=os.path.join(log_dir, "predict_passes.log"),
+        max_bytes=LOG_MAX_BYTES, backup_count=LOG_BACKUP_COUNT,
     )
-    file_handler.setFormatter(formatter)
-    logger.addHandler(file_handler)
-
-    console_handler = logging.StreamHandler()
-    console_handler.setFormatter(formatter)
-    logger.addHandler(console_handler)
 
 
 # --- Helpers -----------------------------------------------------------------
-
-def normalize_sat_name(name: str) -> str:
-    return " ".join(name.strip().upper().replace("-", " ").replace("_", " ").split())
-
-
-def isoformat_utc(dt: datetime) -> str:
-    return (
-        dt.astimezone(timezone.utc)
-        .replace(microsecond=0)
-        .isoformat()
-        .replace("+00:00", "Z")
-    )
-
 
 def generate_pass_id(start_dt: datetime, satellite: str) -> str:
     """Generate pass-id from start time and satellite name.
@@ -383,6 +359,46 @@ BEHAVIOR:
     return parser.parse_args()
 
 
+def _load_timescale(sf_load: Loader):
+    try:
+        return sf_load.timescale()
+    except Exception:
+        logger.warning("Skyfield timescale download failed; falling back to builtin data.")
+        return sf_load.timescale(builtin=True)
+
+
+def _compute_all_passes(
+    ts,
+    observer,
+    sat_map: Dict[str, EarthSatellite],
+    satellites: Sequence[Dict[str, Any]],
+    start_dt: datetime,
+    end_dt: datetime,
+) -> List[Dict[str, Any]]:
+    """Compute the passes of every configured satellite that is present in the TLE."""
+    all_passes: List[Dict[str, Any]] = []
+
+    for sat_cfg in satellites:
+        sat_key = normalize_sat_name(sat_cfg["name"])
+        sat_obj = sat_map.get(sat_key)
+        if sat_obj is None:
+            logger.warning("Satellite not found in TLE: %s", sat_cfg["name"])
+            continue
+
+        logger.info(
+            "Computing passes for %s (min_elevation=%.1f°)",
+            sat_cfg["name"], float(sat_cfg["min_elevation"]),
+        )
+
+        sat_passes = compute_passes_for_satellite(
+            ts, observer, sat_obj, sat_cfg, start_dt, end_dt
+        )
+        logger.info("Found %d passes for %s", len(sat_passes), sat_cfg["name"])
+        all_passes.extend(sat_passes)
+
+    return all_passes
+
+
 def main() -> int:
     parse_args()  # Process --help / -h if requested
     base_dir = Path(__file__).resolve().parent.parent
@@ -422,14 +438,8 @@ def main() -> int:
     # Keep Skyfield's leap-second / ephemeris data local (no network at runtime).
     os.makedirs(SKYFIELD_DATA_DIR, exist_ok=True)
     sf_load = Loader(SKYFIELD_DATA_DIR)
-    try:
-        ts = sf_load.timescale()
-    except Exception:
-        logger.warning("Skyfield timescale download failed; falling back to builtin data.")
-        ts = sf_load.timescale(builtin=True)
-
-    sat_objects = sf_load.tle_file(tle_file)
-    sat_map = build_satellite_map(sat_objects)
+    ts = _load_timescale(sf_load)
+    sat_map = build_satellite_map(sf_load.tle_file(tle_file))
 
     observer = wgs84.latlon(
         qth["latitude"],
@@ -445,25 +455,9 @@ def main() -> int:
         isoformat_utc(start_dt), isoformat_utc(end_dt), window_hours,
     )
 
-    all_passes: List[Dict[str, Any]] = []
-
-    for sat_cfg in satellites:
-        sat_key = normalize_sat_name(sat_cfg["name"])
-        sat_obj = sat_map.get(sat_key)
-        if sat_obj is None:
-            logger.warning("Satellite not found in TLE: %s", sat_cfg["name"])
-            continue
-
-        logger.info(
-            "Computing passes for %s (min_elevation=%.1f°)",
-            sat_cfg["name"], float(sat_cfg["min_elevation"]),
-        )
-
-        sat_passes = compute_passes_for_satellite(
-            ts, observer, sat_obj, sat_cfg, start_dt, end_dt
-        )
-        logger.info("Found %d passes for %s", len(sat_passes), sat_cfg["name"])
-        all_passes.extend(sat_passes)
+    all_passes = _compute_all_passes(
+        ts, observer, sat_map, satellites, start_dt, end_dt
+    )
 
     if not all_passes:
         logger.warning(

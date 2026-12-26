@@ -12,6 +12,7 @@ import sys
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).parent.parent / "lib"))
 from read_config import read_config, ConfigError
+from satpi_util import resolve_config_path
 
 # Define which columns to show for each level
 COLUMN_LEVELS = {
@@ -121,13 +122,6 @@ def parse_args():
         help="Include setup columns in output",
     )
     return parser.parse_args()
-
-
-def get_config_path(cli_value: str | None) -> str:
-    if cli_value:
-        return os.path.abspath(cli_value)
-    base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    return os.path.join(base_dir, "config", "config.ini")
 
 
 def open_db(db_path: str) -> sqlite3.Connection:
@@ -264,14 +258,7 @@ def query_pass_id(conn: sqlite3.Connection, pass_id: str) -> list[sqlite3.Row]:
     return list(conn.execute(sql, (pass_id,)).fetchall())
 
 
-def query_similar_passes(
-    conn: sqlite3.Connection,
-    pass_id: str,
-    max_elevation_delta: float,
-    max_mid_azimuth_delta: float,
-    same_direction_only: bool,
-    columns: list[str],
-) -> list[dict[str, Any]]:
+def fetch_reference_pass(conn: sqlite3.Connection, pass_id: str) -> sqlite3.Row | None:
     ref_sql = """
     SELECT
         h.pass_id,
@@ -285,11 +272,16 @@ def query_similar_passes(
     FROM pass_header h
     WHERE h.pass_id = ?
     """
+    return conn.execute(ref_sql, (pass_id,)).fetchone()
 
-    ref = conn.execute(ref_sql, (pass_id,)).fetchone()
-    if ref is None:
-        return []
 
+def fetch_similar_candidates(
+    conn: sqlite3.Connection,
+    pass_id: str,
+    satellite: str,
+    pipeline: str,
+) -> list[sqlite3.Row]:
+    """All other passes of the same satellite and pipeline, newest first."""
     sql = """
     SELECT
         h.pass_id,
@@ -314,50 +306,58 @@ def query_similar_passes(
       AND h.pipeline = ?
     ORDER BY h.pass_start DESC
     """
+    return conn.execute(sql, (pass_id, satellite, pipeline)).fetchall()
 
-    candidates = conn.execute(sql, (pass_id, ref["satellite"], ref["pipeline"])).fetchall()
+
+def similarity_deltas(
+    ref: sqlite3.Row,
+    row: sqlite3.Row,
+    max_elevation_delta: float,
+    max_mid_azimuth_delta: float,
+    same_direction_only: bool,
+) -> tuple[float, float] | None:
+    """Return (elevation_delta, azimuth_delta) if row is similar to ref, else None."""
+    if ref["culmination_elevation_deg"] is None or row["culmination_elevation_deg"] is None:
+        return None
+
+    elevation_delta = abs(float(row["culmination_elevation_deg"]) - float(ref["culmination_elevation_deg"]))
+    if elevation_delta > max_elevation_delta:
+        return None
+
+    mid_delta = angular_delta_deg(
+        float(ref["culmination_azimuth_deg"]) if ref["culmination_azimuth_deg"] is not None else None,
+        float(row["culmination_azimuth_deg"]) if row["culmination_azimuth_deg"] is not None else None,
+    )
+    if mid_delta is None or mid_delta > max_mid_azimuth_delta:
+        return None
+
+    if same_direction_only and row["direction"] != ref["direction"]:
+        return None
+
+    return elevation_delta, mid_delta
+
+
+def query_similar_passes(
+    conn: sqlite3.Connection,
+    pass_id: str,
+    max_elevation_delta: float,
+    max_mid_azimuth_delta: float,
+    same_direction_only: bool,
+) -> list[dict[str, Any]]:
+    ref = fetch_reference_pass(conn, pass_id)
+    if ref is None:
+        return []
 
     filtered: list[dict[str, Any]] = []
 
-    for row in candidates:
-        if ref["culmination_elevation_deg"] is None or row["culmination_elevation_deg"] is None:
+    for row in fetch_similar_candidates(conn, pass_id, ref["satellite"], ref["pipeline"]):
+        deltas = similarity_deltas(ref, row, max_elevation_delta, max_mid_azimuth_delta, same_direction_only)
+        if deltas is None:
             continue
 
-        elevation_delta = abs(float(row["culmination_elevation_deg"]) - float(ref["culmination_elevation_deg"]))
-        if elevation_delta > max_elevation_delta:
-            continue
-
-        mid_delta = angular_delta_deg(
-            float(ref["culmination_azimuth_deg"]) if ref["culmination_azimuth_deg"] is not None else None,
-            float(row["culmination_azimuth_deg"]) if row["culmination_azimuth_deg"] is not None else None,
-        )
-        if mid_delta is None or mid_delta > max_mid_azimuth_delta:
-            continue
-
-        if same_direction_only and row["direction"] != ref["direction"]:
-            continue
-
-        filtered.append(
-            {
-                "pass_id": row["pass_id"],
-                "satellite": row["satellite"],
-                "pass_start": row["pass_start"],
-                "gain": row["gain"],
-                "culmination_elevation_deg": row["culmination_elevation_deg"],
-                "culmination_azimuth_deg": row["culmination_azimuth_deg"],
-                "direction": row["direction"],
-                "total_deframer_synced_seconds": row["total_deframer_synced_seconds"],
-                "median_snr_synced": row["median_snr_synced"],
-                "median_ber_synced": row["median_ber_synced"],
-                "antenna_type": row["antenna_type"],
-                "antenna_location": row["antenna_location"],
-                "feedline": row["feedline"],
-                "raspberry_pi": row["raspberry_pi"],
-                "power_supply": row["power_supply"],
-                "elevation_delta_deg": elevation_delta,
-                "azimuth_delta_deg": mid_delta,
-            }
-        )
+        match = dict(row)
+        match["elevation_delta_deg"], match["azimuth_delta_deg"] = deltas
+        filtered.append(match)
 
     filtered.sort(
         key=lambda r: (
@@ -371,7 +371,7 @@ def query_similar_passes(
 
 def main() -> int:
     args = parse_args()
-    config_path = get_config_path(args.config)
+    config_path = resolve_config_path(args.config)
 
     try:
         config = read_config(config_path)
@@ -401,7 +401,6 @@ def main() -> int:
                 args.max_elevation_delta,
                 args.max_mid_azimuth_delta,
                 args.same_direction_only,
-                columns,
             )
             print_rows(rows, columns)
             return 0

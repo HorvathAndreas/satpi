@@ -25,13 +25,11 @@ import signal
 import sqlite3
 import subprocess
 import sys
-import tempfile
 from collections import Counter, defaultdict
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
-from logging.handlers import RotatingFileHandler
 from pathlib import Path
-from typing import Any, Iterable, List, Optional, Sequence
+from typing import Any, Iterable, Sequence
 
 from reportlab.lib import colors
 from reportlab.lib.enums import TA_LEFT
@@ -48,10 +46,10 @@ from reportlab.platypus import (
     TableStyle,
 )
 
-import sys
-from pathlib import Path
 sys.path.insert(0, str(Path(__file__).parent.parent / "lib"))
 from read_config import read_config, ConfigError
+from log_setup import configure_logger
+from satpi_util import resolve_config_path
 
 # --- Constants ---------------------------------------------------------------
 
@@ -88,21 +86,11 @@ def _install_signal_handlers() -> None:
 # --- Logging -----------------------------------------------------------------
 
 def setup_logging(log_dir: str) -> None:
-    os.makedirs(log_dir, exist_ok=True)
-    log_file = os.path.join(log_dir, "optimize_reception.log")
-
-    logger.setLevel(logging.INFO)
-    logger.handlers.clear()
-
-    fmt = logging.Formatter("%(asctime)s [%(levelname)s] %(message)s")
-
-    fh = RotatingFileHandler(log_file, maxBytes=LOG_MAX_BYTES, backupCount=LOG_BACKUP_COUNT)
-    fh.setFormatter(fmt)
-    logger.addHandler(fh)
-
-    ch = logging.StreamHandler()
-    ch.setFormatter(fmt)
-    logger.addHandler(ch)
+    configure_logger(
+        logger,
+        log_file=os.path.join(log_dir, "optimize_reception.log"),
+        max_bytes=LOG_MAX_BYTES, backup_count=LOG_BACKUP_COUNT,
+    )
 
 
 # --- CLI ---------------------------------------------------------------------
@@ -134,13 +122,6 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
-def get_config_path(cli_value: str | None) -> str:
-    if cli_value:
-        return os.path.abspath(cli_value)
-    base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    return os.path.join(base_dir, "config", "config.ini")
-
-
 # --- Optimizer settings ------------------------------------------------------
 
 def _coerce_bool(v: Any, default: bool) -> bool:
@@ -165,6 +146,20 @@ def _coerce_float(v: Any, default: float) -> float:
         return default
 
 
+def _read_optimizer_section_from_ini(config_path: str) -> dict[str, Any]:
+    """Read the raw [optimize_reception] section straight from the INI file."""
+    parser = configparser.ConfigParser(interpolation=None)
+    try:
+        read = parser.read(config_path, encoding="utf-8")
+    except configparser.Error as e:
+        raise ConfigError(f"Failed to parse {config_path}: {e}") from e
+    if not read:
+        raise ConfigError(f"Could not read config file: {config_path}")
+    if not parser.has_section("optimize_reception"):
+        raise ConfigError("Missing [optimize_reception] section in config.ini")
+    return dict(parser["optimize_reception"])
+
+
 def load_optimizer_settings(config_path: str, config: dict[str, Any]) -> dict[str, Any]:
     """Return parsed [optimize_reception] settings.
 
@@ -174,18 +169,7 @@ def load_optimizer_settings(config_path: str, config: dict[str, Any]) -> dict[st
     section: dict[str, Any] = dict(config.get("optimize_reception") or {})
 
     if not section:
-        parser = configparser.ConfigParser(interpolation=None)
-        try:
-            read = parser.read(config_path, encoding="utf-8")
-        except configparser.Error as e:
-            raise ConfigError(f"Failed to parse {config_path}: {e}") from e
-        if not read:
-            raise ConfigError(f"Could not read config file: {config_path}")
-        if not parser.has_section("optimize_reception"):
-            raise ConfigError("Missing [optimize_reception] section in config.ini")
-        s = parser["optimize_reception"]
-        for key in s:
-            section[key] = s[key]
+        section = _read_optimizer_section_from_ini(config_path)
 
     band_limits = sorted(
         _coerce_float(
@@ -347,85 +331,84 @@ def open_db(db_path: str) -> sqlite3.Connection:
     return conn
 
 
+_PASS_METRICS_QUERY = """
+    SELECT
+        h.pass_id,
+        h.source_file,
+        h.satellite,
+        h.pipeline,
+        h.gain,
+        h.setup_id,
+        s.antenna_type,
+        s.antenna_location,
+        s.antenna_orientation,
+        s.lna,
+        s.rf_filter,
+        s.feedline,
+        s.raspberry_pi,
+        s.power_supply,
+        s.additional_info,
+        h.aos_azimuth_deg,
+        h.culmination_azimuth_deg,
+        h.los_azimuth_deg,
+        h.culmination_elevation_deg,
+        h.direction,
+        h.sample_count,
+        h.first_deframer_sync_delay_seconds,
+        h.total_deframer_synced_seconds,
+        h.sync_drop_count,
+        h.median_snr_synced,
+        h.median_ber_synced,
+        h.peak_snr_db
+    FROM pass_header h
+    JOIN setup s ON h.setup_id = s.setup_id
+    ORDER BY h.pass_start
+"""
+
+
+def _row_to_pass_metrics(row: sqlite3.Row) -> PassMetrics:
+    return PassMetrics(
+        path=_opt_str(row, "source_file"),
+        pass_id=_opt_str(row, "pass_id"),
+        satellite=_opt_str(row, "satellite"),
+        pipeline=_opt_str(row, "pipeline"),
+        gain=_opt_float_default(row, "gain", 0.0),
+        setup_id=_opt_int_default(row, "setup_id", 0),
+        antenna_type=_opt_str(row, "antenna_type"),
+        antenna_location=_opt_str(row, "antenna_location"),
+        antenna_orientation=_opt_str(row, "antenna_orientation"),
+        lna=_opt_str(row, "lna"),
+        rf_filter=_opt_str(row, "rf_filter"),
+        feedline=_opt_str(row, "feedline"),
+        raspberry_pi=_opt_str(row, "raspberry_pi"),
+        power_supply=_opt_str(row, "power_supply"),
+        additional_info=_opt_str(row, "additional_info"),
+        aos_azimuth_deg=_opt_float(row, "aos_azimuth_deg"),
+        culmination_azimuth_deg=_opt_float(row, "culmination_azimuth_deg"),
+        los_azimuth_deg=_opt_float(row, "los_azimuth_deg"),
+        culmination_elevation_deg=_opt_float(row, "culmination_elevation_deg"),
+        direction=_opt_str(row, "direction", "unknown") or "unknown",
+        sample_count=_opt_int_default(row, "sample_count", 0),
+        first_deframer_sync_delay_seconds=_opt_float(row, "first_deframer_sync_delay_seconds"),
+        total_deframer_synced_seconds=_opt_float_default(row, "total_deframer_synced_seconds", 0.0),
+        sync_drop_count=_opt_int_default(row, "sync_drop_count", 0),
+        median_snr_synced=_opt_float(row, "median_snr_synced"),
+        median_ber_synced=_opt_float(row, "median_ber_synced"),
+        peak_snr_db=_opt_float(row, "peak_snr_db"),
+    )
+
+
 def load_metrics_from_db(db_path: str) -> list[PassMetrics]:
     conn = open_db(db_path)
     try:
         try:
-            rows = conn.execute(
-                """
-                SELECT
-                    h.pass_id,
-                    h.source_file,
-                    h.satellite,
-                    h.pipeline,
-                    h.gain,
-                    h.setup_id,
-                    s.antenna_type,
-                    s.antenna_location,
-                    s.antenna_orientation,
-                    s.lna,
-                    s.rf_filter,
-                    s.feedline,
-                    s.raspberry_pi,
-                    s.power_supply,
-                    s.additional_info,
-                    h.aos_azimuth_deg,
-                    h.culmination_azimuth_deg,
-                    h.los_azimuth_deg,
-                    h.culmination_elevation_deg,
-                    h.direction,
-                    h.sample_count,
-                    h.first_deframer_sync_delay_seconds,
-                    h.total_deframer_synced_seconds,
-                    h.sync_drop_count,
-                    h.median_snr_synced,
-                    h.median_ber_synced,
-                    h.peak_snr_db
-                FROM pass_header h
-                JOIN setup s ON h.setup_id = s.setup_id
-                ORDER BY h.pass_start
-                """
-            ).fetchall()
+            rows = conn.execute(_PASS_METRICS_QUERY).fetchall()
         except sqlite3.Error as e:
             raise RuntimeError(f"Database query failed: {e}") from e
     finally:
         conn.close()
 
-    metrics: list[PassMetrics] = []
-    for row in rows:
-        metrics.append(
-            PassMetrics(
-                path=_opt_str(row, "source_file"),
-                pass_id=_opt_str(row, "pass_id"),
-                satellite=_opt_str(row, "satellite"),
-                pipeline=_opt_str(row, "pipeline"),
-                gain=_opt_float_default(row, "gain", 0.0),
-                setup_id=_opt_int_default(row, "setup_id", 0),
-                antenna_type=_opt_str(row, "antenna_type"),
-                antenna_location=_opt_str(row, "antenna_location"),
-                antenna_orientation=_opt_str(row, "antenna_orientation"),
-                lna=_opt_str(row, "lna"),
-                rf_filter=_opt_str(row, "rf_filter"),
-                feedline=_opt_str(row, "feedline"),
-                raspberry_pi=_opt_str(row, "raspberry_pi"),
-                power_supply=_opt_str(row, "power_supply"),
-                additional_info=_opt_str(row, "additional_info"),
-                aos_azimuth_deg=_opt_float(row, "aos_azimuth_deg"),
-                culmination_azimuth_deg=_opt_float(row, "culmination_azimuth_deg"),
-                los_azimuth_deg=_opt_float(row, "los_azimuth_deg"),
-                culmination_elevation_deg=_opt_float(row, "culmination_elevation_deg"),
-                direction=_opt_str(row, "direction", "unknown") or "unknown",
-                sample_count=_opt_int_default(row, "sample_count", 0),
-                first_deframer_sync_delay_seconds=_opt_float(row, "first_deframer_sync_delay_seconds"),
-                total_deframer_synced_seconds=_opt_float_default(row, "total_deframer_synced_seconds", 0.0),
-                sync_drop_count=_opt_int_default(row, "sync_drop_count", 0),
-                median_snr_synced=_opt_float(row, "median_snr_synced"),
-                median_ber_synced=_opt_float(row, "median_ber_synced"),
-                peak_snr_db=_opt_float(row, "peak_snr_db"),
-            )
-        )
-
-    return metrics
+    return [_row_to_pass_metrics(row) for row in rows]
 
 
 # --- Scoring -----------------------------------------------------------------
@@ -506,6 +489,17 @@ def comparable_candidates(metrics_list: list[PassMetrics]) -> list[PassMetrics]:
     ]
 
 
+def _group_sort_key(g: list[PassMetrics]) -> tuple:
+    min_el = safe_min([m.culmination_elevation_deg for m in g])
+    return (
+        g[0].satellite,
+        g[0].pipeline,
+        g[0].direction,
+        min_el if min_el is not None else float("inf"),
+        g[0].pass_id,
+    )
+
+
 def build_similar_pass_groups(metrics_list: list[PassMetrics], settings: dict[str, Any]) -> list[list[PassMetrics]]:
     """Seed-based greedy clustering.
 
@@ -533,16 +527,6 @@ def build_similar_pass_groups(metrics_list: list[PassMetrics], settings: dict[st
             for item in group:
                 used.add(item.pass_id)
             groups.append(group)
-
-    def _group_sort_key(g: list[PassMetrics]) -> tuple:
-        min_el = safe_min([m.culmination_elevation_deg for m in g])
-        return (
-            g[0].satellite,
-            g[0].pipeline,
-            g[0].direction,
-            min_el if min_el is not None else float("inf"),
-            g[0].pass_id,
-        )
 
     groups.sort(key=_group_sort_key)
     return groups
@@ -643,47 +627,55 @@ def setup_label(m: PassMetrics) -> str:
 
 # --- Skyplot subprocess ------------------------------------------------------
 
+def _skyplot_command(
+    plot_script: Path,
+    items: list[PassMetrics],
+    db_path: str,
+    target_path: Path,
+    highlight_pass_id: str | None,
+    highlight_label: str,
+) -> list[str]:
+    cmd: list[str] = [
+        sys.executable, str(plot_script),
+        "--db-path", db_path,
+        "--output", str(target_path),
+    ]
+    for item in items:
+        cmd.extend(["--pass-id-list", item.pass_id])
+    if highlight_pass_id:
+        cmd.extend(["--highlight-pass-id", highlight_pass_id, "--highlight-label", highlight_label])
+    return cmd
+
+
 def make_group_skyplot(
     group_id: int,
     items: list[PassMetrics],
     output_dir: Path,
     base_dir: Path,
+    db_path: str,
     highlight_pass_id: str | None = None,
     highlight_label: str = "winning pass",
 ) -> str | None:
-    """Invoke plot_receptions.py as a subprocess to produce a skyplot PNG.
-
-    The current plot_receptions.py writes to a fixed path; we atomically move
-    it into the group-specific target. This function is NOT safe to run in
-    parallel with another instance targeting the same fixed path.
-    """
+    """Invoke plot_reception.py as a subprocess to produce the group's skyplot PNG."""
     if len(items) < 2:
         return None
 
-    plot_script = base_dir / "bin" / "plot_receptions.py"
+    plot_script = base_dir / "bin" / "plot_reception.py"
     if not plot_script.exists():
         logger.warning("skyplot skipped: plot script not found at %s", plot_script)
         return None
 
     target_path = output_dir / f"group_{group_id:02d}_skyplot.png"
-    temp_output = base_dir / "results" / "reports" / "skyplot_grouped_passes.png"
-
-    temp_output.parent.mkdir(parents=True, exist_ok=True)
-    if temp_output.exists():
+    if target_path.exists():
         try:
-            temp_output.unlink()
+            target_path.unlink()
         except OSError as e:
-            logger.warning("could not clear previous skyplot temp: %s", e)
-
-    cmd: list[str] = [sys.executable, str(plot_script)]
-    for item in items:
-        cmd.extend(["--pass-id-list", item.pass_id])
-    if highlight_pass_id:
-        cmd.extend(["--highlight-pass-id", highlight_pass_id, "--highlight-label", highlight_label])
+            logger.warning("could not clear previous skyplot %s: %s", target_path, e)
 
     try:
         result = subprocess.run(
-            cmd,
+            _skyplot_command(plot_script, items, db_path, target_path,
+                             highlight_pass_id, highlight_label),
             cwd=str(base_dir),
             capture_output=True,
             text=True,
@@ -701,14 +693,8 @@ def make_group_skyplot(
         )
         return None
 
-    if not temp_output.exists():
+    if not target_path.exists():
         logger.warning("skyplot subprocess reported success but produced no output file")
-        return None
-
-    try:
-        os.replace(str(temp_output), str(target_path))
-    except OSError as e:
-        logger.warning("could not move skyplot to target: %s", e)
         return None
 
     return str(target_path)
@@ -779,6 +765,58 @@ def _score_sort_key(avg_score: float | None) -> float:
     return avg_score if avg_score is not None else float("-inf")
 
 
+def _delta_criteria(settings: dict[str, Any]) -> dict[str, Any]:
+    """The four max-delta grouping limits, in report order."""
+    return {
+        "max_delta_aos_azimuth": settings["max_delta_aos_azimuth"],
+        "max_delta_los_azimuth": settings["max_delta_los_azimuth"],
+        "max_delta_culmination_azimuth": settings["max_delta_culmination_azimuth"],
+        "max_delta_culmination_elevation": settings["max_delta_culmination_elevation"],
+    }
+
+
+def _pick_winner(
+    items: list[PassMetrics],
+    setup_summaries: list[dict[str, Any]],
+    evaluable: bool,
+) -> tuple[int | None, str | None]:
+    """Return (winner_setup_id, winner_pass_id) for a group.
+
+    The winning setup is the one with the best average score (first entry of
+    the already sorted *setup_summaries*); the winning pass is that setup's
+    best-scoring pass.
+    """
+    if not (evaluable and setup_summaries and setup_summaries[0]["avg_score"] is not None):
+        return None, None
+
+    winner_setup_id = setup_summaries[0]["setup_id"]
+    winner_candidates = [
+        m for m in items
+        if m.setup_id == winner_setup_id and m.score is not None
+    ]
+    if not winner_candidates:
+        return winner_setup_id, None
+
+    winner_candidates.sort(
+        key=lambda m: (m.score, m.total_deframer_synced_seconds),
+        reverse=True,
+    )
+    return winner_setup_id, winner_candidates[0].pass_id
+
+
+def _geometry_span(items: list[PassMetrics]) -> dict[str, float | None]:
+    return {
+        "aos_azimuth_min": safe_min([m.aos_azimuth_deg for m in items]),
+        "aos_azimuth_max": safe_max([m.aos_azimuth_deg for m in items]),
+        "los_azimuth_min": safe_min([m.los_azimuth_deg for m in items]),
+        "los_azimuth_max": safe_max([m.los_azimuth_deg for m in items]),
+        "culmination_azimuth_min": safe_min([m.culmination_azimuth_deg for m in items]),
+        "culmination_azimuth_max": safe_max([m.culmination_azimuth_deg for m in items]),
+        "culmination_elevation_min": safe_min([m.culmination_elevation_deg for m in items]),
+        "culmination_elevation_max": safe_max([m.culmination_elevation_deg for m in items]),
+    }
+
+
 def evaluate_group(
     group_id: int,
     items: list[PassMetrics],
@@ -787,6 +825,7 @@ def evaluate_group(
     min_setups: int,
     plot_dir: Path | None,
     base_dir: Path,
+    db_path: str,
 ) -> dict[str, Any]:
     grouped = group_by_setup(items)
     setup_summaries = [summarize_setup_items(v) for v in grouped.values()]
@@ -795,27 +834,14 @@ def evaluate_group(
     unique_setups = sorted(grouped.keys())
     evaluable = len(items) >= min_passes and len(unique_setups) >= min_setups
 
-    winner_setup_id: int | None = None
-    winner_pass_id: str | None = None
-    if evaluable and setup_summaries and setup_summaries[0]["avg_score"] is not None:
-        winner_setup_id = setup_summaries[0]["setup_id"]
-        winner_candidates = [
-            m for m in items
-            if m.setup_id == winner_setup_id and m.score is not None
-        ]
-        if winner_candidates:
-            winner_candidates.sort(
-                key=lambda m: (m.score, m.total_deframer_synced_seconds),
-                reverse=True,
-            )
-            winner_pass_id = winner_candidates[0].pass_id
+    winner_setup_id, winner_pass_id = _pick_winner(items, setup_summaries, evaluable)
 
     score_values = [float(m.score) for m in items if m.score is not None]
 
     skyplot_path: str | None = None
     if plot_dir is not None:
         skyplot_path = make_group_skyplot(
-            group_id, items, plot_dir, base_dir,
+            group_id, items, plot_dir, base_dir, db_path,
             highlight_pass_id=winner_pass_id, highlight_label="winning pass",
         )
 
@@ -833,24 +859,12 @@ def evaluate_group(
         "criteria": {
             "same_satellite": True,
             "same_pipeline": True,
-            "max_delta_aos_azimuth": settings["max_delta_aos_azimuth"],
-            "max_delta_los_azimuth": settings["max_delta_los_azimuth"],
-            "max_delta_culmination_azimuth": settings["max_delta_culmination_azimuth"],
-            "max_delta_culmination_elevation": settings["max_delta_culmination_elevation"],
+            **_delta_criteria(settings),
         },
-        "geometry_span": {
-            "aos_azimuth_min": safe_min([m.aos_azimuth_deg for m in items]),
-            "aos_azimuth_max": safe_max([m.aos_azimuth_deg for m in items]),
-            "los_azimuth_min": safe_min([m.los_azimuth_deg for m in items]),
-            "los_azimuth_max": safe_max([m.los_azimuth_deg for m in items]),
-            "culmination_azimuth_min": safe_min([m.culmination_azimuth_deg for m in items]),
-            "culmination_azimuth_max": safe_max([m.culmination_azimuth_deg for m in items]),
-            "culmination_elevation_min": safe_min([m.culmination_elevation_deg for m in items]),
-            "culmination_elevation_max": safe_max([m.culmination_elevation_deg for m in items]),
-        },
+        "geometry_span": _geometry_span(items),
         "score_range": {
-            "min_score": safe_min(score_values) if score_values else None,
-            "max_score": safe_max(score_values) if score_values else None,
+            "min_score": safe_min(score_values),
+            "max_score": safe_max(score_values),
         },
         "evaluable": evaluable,
         "winner_setup_id": winner_setup_id,
@@ -900,6 +914,7 @@ def evaluate_groups(
     min_setups: int,
     plot_dir: Path | None,
     base_dir: Path,
+    db_path: str,
 ) -> list[dict[str, Any]]:
     evaluated: list[dict[str, Any]] = []
     total = len(groups)
@@ -909,7 +924,7 @@ def evaluate_groups(
             break
         logger.info("Evaluating group %d/%d (%d passes)", idx, total, len(group))
         evaluated.append(
-            evaluate_group(idx, group, settings, min_passes, min_setups, plot_dir, base_dir)
+            evaluate_group(idx, group, settings, min_passes, min_setups, plot_dir, base_dir, db_path)
         )
     return evaluated
 
@@ -970,10 +985,7 @@ def build_payload(
         "min_passes_per_group": min_passes_per_group,
         "min_setups_per_group": min_setups_per_group,
         "grouping_criteria": {
-            "max_delta_aos_azimuth": settings["max_delta_aos_azimuth"],
-            "max_delta_los_azimuth": settings["max_delta_los_azimuth"],
-            "max_delta_culmination_azimuth": settings["max_delta_culmination_azimuth"],
-            "max_delta_culmination_elevation": settings["max_delta_culmination_elevation"],
+            **_delta_criteria(settings),
             "elevation_band_limits": settings["elevation_band_limits"],
         },
         "duplicate_setup_fingerprints": detect_duplicate_setup_fingerprints(metrics_all),
@@ -1024,6 +1036,15 @@ def add_table(story: list, rows: list, col_widths_mm: list[float],
     story.append(table)
 
 
+def kv_rows(pairs: Sequence[tuple[Any, Any]], style) -> list:
+    """Two-column table rows (first pair is the header) from (label, value) pairs."""
+    return [[make_para(label, style), make_para(value, style)] for label, value in pairs]
+
+
+def header_row(labels: Sequence[str], style) -> list:
+    return [make_para(label, style) for label in labels]
+
+
 def write_report_pdf(output_path: str, payload: dict[str, Any]) -> None:
     tmp_path = output_path + ".tmp"
     doc = SimpleDocTemplate(
@@ -1054,6 +1075,17 @@ def write_report_pdf(output_path: str, payload: dict[str, Any]) -> None:
 
     story: list = []
 
+    _pdf_intro(story, payload, title_style, body, small)
+    _pdf_criteria_section(story, payload, small, h1)
+    _pdf_global_section(story, payload, small, h1)
+    _pdf_setup_overview_section(story, payload, small, h1)
+    _pdf_groups_section(story, payload, small, h1, h2, doc)
+
+    doc.build(story)
+    os.replace(tmp_path, output_path)
+
+
+def _pdf_intro(story, payload, title_style, body, small):
     story.append(Paragraph("SATPI Similar-Pass Group Analysis", title_style))
     story.append(Spacer(1, 3 * mm))
     story.append(Paragraph(
@@ -1069,31 +1101,22 @@ def write_report_pdf(output_path: str, payload: dict[str, Any]) -> None:
     ))
     story.append(Spacer(1, 4 * mm))
 
-    _pdf_criteria_section(story, payload, small, h1)
-    _pdf_global_section(story, payload, small, h1)
-    _pdf_setup_overview_section(story, payload, small, h1)
-    _pdf_groups_section(story, payload, small, h1, h2, doc)
-
-    doc.build(story)
-    os.replace(tmp_path, output_path)
-
 
 def _pdf_criteria_section(story, payload, small, h1):
     story.append(Paragraph("1. Grouping Criteria", h1))
     c = payload["grouping_criteria"]
-    criteria_rows = [
-        [make_para("Criterion", small), make_para("Value", small)],
-        [make_para("Same satellite", small), make_para("required", small)],
-        [make_para("Same pipeline", small), make_para("required", small)],
-        [make_para("Max delta AOS azimuth [deg]", small), make_para(str(c["max_delta_aos_azimuth"]), small)],
-        [make_para("Max delta LOS azimuth [deg]", small), make_para(str(c["max_delta_los_azimuth"]), small)],
-        [make_para("Elevation bands [deg]", small),
-         make_para(", ".join(str(int(x)) for x in c["elevation_band_limits"]), small)],
-        [make_para("Max delta culmination azimuth [deg]", small), make_para(str(c["max_delta_culmination_azimuth"]), small)],
-        [make_para("Max delta culmination elevation [deg]", small), make_para(str(c["max_delta_culmination_elevation"]), small)],
-        [make_para("Minimum passes per evaluable group", small), make_para(str(payload["min_passes_per_group"]), small)],
-        [make_para("Minimum setups per evaluable group", small), make_para(str(payload["min_setups_per_group"]), small)],
-    ]
+    criteria_rows = kv_rows([
+        ("Criterion", "Value"),
+        ("Same satellite", "required"),
+        ("Same pipeline", "required"),
+        ("Max delta AOS azimuth [deg]", str(c["max_delta_aos_azimuth"])),
+        ("Max delta LOS azimuth [deg]", str(c["max_delta_los_azimuth"])),
+        ("Elevation bands [deg]", ", ".join(str(int(x)) for x in c["elevation_band_limits"])),
+        ("Max delta culmination azimuth [deg]", str(c["max_delta_culmination_azimuth"])),
+        ("Max delta culmination elevation [deg]", str(c["max_delta_culmination_elevation"])),
+        ("Minimum passes per evaluable group", str(payload["min_passes_per_group"])),
+        ("Minimum setups per evaluable group", str(payload["min_setups_per_group"])),
+    ], small)
     add_table(story, criteria_rows, [80, 120], font_size=8)
     story.append(Spacer(1, 4 * mm))
 
@@ -1101,14 +1124,32 @@ def _pdf_criteria_section(story, payload, small, h1):
 def _pdf_global_section(story, payload, small, h1):
     story.append(Paragraph("2. Global Summary", h1))
     g = payload["global_summary"]
-    rows = [
-        [make_para("Metric", small), make_para("Value", small)],
-        [make_para("Total passes analyzed", small), make_para(str(payload["total_passes_analyzed"]), small)],
-        [make_para("Candidate passes with full geometry", small), make_para(str(payload["candidate_passes"]), small)],
-        [make_para("Total groups", small), make_para(str(g["total_groups"]), small)],
-        [make_para("Evaluable groups", small), make_para(str(g["evaluable_groups"]), small)],
-    ]
+    rows = kv_rows([
+        ("Metric", "Value"),
+        ("Total passes analyzed", str(payload["total_passes_analyzed"])),
+        ("Candidate passes with full geometry", str(payload["candidate_passes"])),
+        ("Total groups", str(g["total_groups"])),
+        ("Evaluable groups", str(g["evaluable_groups"])),
+    ], small)
     add_table(story, rows, [80, 120], font_size=8)
+    story.append(Spacer(1, 4 * mm))
+
+
+def _pdf_duplicate_setups_note(story, duplicates, small):
+    story.append(Paragraph(
+        ptext(
+            "Note: Some setup IDs appear to have identical visible configuration fields. "
+            "These may be duplicate setup records in the database."
+        ),
+        small,
+    ))
+    story.append(Spacer(1, 2 * mm))
+    dup_rows = kv_rows(
+        [("Duplicate fingerprint", "Setup IDs")]
+        + [(fp, ", ".join(str(x) for x in ids)) for fp, ids in duplicates.items()],
+        small,
+    )
+    add_table(story, dup_rows, [170, 40], font_size=7.2)
     story.append(Spacer(1, 4 * mm))
 
 
@@ -1117,30 +1158,11 @@ def _pdf_setup_overview_section(story, payload, small, h1):
     g = payload["global_summary"]
 
     if payload["duplicate_setup_fingerprints"]:
-        story.append(Paragraph(
-            ptext(
-                "Note: Some setup IDs appear to have identical visible configuration fields. "
-                "These may be duplicate setup records in the database."
-            ),
-            small,
-        ))
-        story.append(Spacer(1, 2 * mm))
-        dup_rows = [[make_para("Duplicate fingerprint", small), make_para("Setup IDs", small)]]
-        for fp, ids in payload["duplicate_setup_fingerprints"].items():
-            dup_rows.append([
-                make_para(fp, small),
-                make_para(", ".join(str(x) for x in ids), small),
-            ])
-        add_table(story, dup_rows, [170, 40], font_size=7.2)
-        story.append(Spacer(1, 4 * mm))
+        _pdf_duplicate_setups_note(story, payload["duplicate_setup_fingerprints"], small)
 
-    so_rows = [[
-        make_para("Setup ID", small),
-        make_para("Wins", small),
-        make_para("Groups Observed", small),
-        make_para("Avg Group Score", small),
-        make_para("Configuration", small),
-    ]]
+    so_rows = [header_row(
+        ["Setup ID", "Wins", "Groups Observed", "Avg Group Score", "Configuration"], small,
+    )]
     for s in g["setup_overview"]:
         so_rows.append([
             make_para(str(s["setup_id"]), small),
@@ -1154,157 +1176,237 @@ def _pdf_setup_overview_section(story, payload, small, h1):
 
 
 def _pdf_groups_section(story, payload, small, h1, h2, doc):
+    """Two pages per group: properties + skyplot, then pass and setup tables."""
     story.append(Paragraph("4. Similar-Pass Groups", h1))
     groups = payload["groups"]
     for idx, group in enumerate(groups):
-        story.append(Paragraph(ptext(f"Group {group['group_id']}: {group['title']}"), h2))
+        heading = ptext(f"Group {group['group_id']}: {group['title']}")
 
-        meta_rows = [
-            [make_para("Property", small), make_para("Value", small)],
-            [make_para("Pass count", small), make_para(str(group["pass_count"]), small)],
-            [make_para("Setup count", small), make_para(str(group["setup_count"]), small)],
-            [make_para("Setup IDs", small), make_para(", ".join(str(x) for x in group["setup_ids"]), small)],
-            [make_para("AOS azimuth span [deg]", small),
-             make_para(f"{fmt(group['geometry_span']['aos_azimuth_min'], 1)} .. "
-                       f"{fmt(group['geometry_span']['aos_azimuth_max'], 1)}", small)],
-            [make_para("LOS azimuth span [deg]", small),
-             make_para(f"{fmt(group['geometry_span']['los_azimuth_min'], 1)} .. "
-                       f"{fmt(group['geometry_span']['los_azimuth_max'], 1)}", small)],
-            [make_para("Culmination azimuth span [deg]", small),
-             make_para(f"{fmt(group['geometry_span']['culmination_azimuth_min'], 1)} .. "
-                       f"{fmt(group['geometry_span']['culmination_azimuth_max'], 1)}", small)],
-            [make_para("Culmination elevation span [deg]", small),
-             make_para(f"{fmt(group['geometry_span']['culmination_elevation_min'], 1)} .. "
-                       f"{fmt(group['geometry_span']['culmination_elevation_max'], 1)}", small)],
-            [make_para("Evaluable", small), make_para(str(group["evaluable"]), small)],
-            [make_para("Winner setup_id", small),
-             make_para(str(group["winner_setup_id"]) if group["winner_setup_id"] is not None else "-", small)],
-            [make_para("Evaluation note", small), make_para(group["evaluation_note"], small)],
-        ]
-        add_table(story, meta_rows, [70, 170], font_size=7.5)
-        story.append(Spacer(1, 3 * mm))
-
-        skyplot = group.get("skyplot_path")
-        if skyplot and os.path.exists(skyplot):
-            story.append(Paragraph("Skyplot of passes in this group", small))
-            story.append(Spacer(1, 1 * mm))
-
-            img = RLImage(skyplot)
-            available_width = doc.width
-            available_height = doc.height - 35 * mm
-            scale = min(
-                available_width / img.drawWidth,
-                available_height / img.drawHeight,
-                1.0,
-            )
-            img.drawWidth *= scale
-            img.drawHeight *= scale
-            story.append(img)
-            story.append(Spacer(1, 2 * mm))
-
+        story.append(Paragraph(heading, h2))
+        _pdf_group_meta_table(story, group, small)
+        _pdf_group_skyplot(story, group, small, doc)
         story.append(PageBreak())
 
-        story.append(Paragraph(ptext(f"Group {group['group_id']}: {group['title']}"), h2))
-        story.append(Paragraph("Passes in this group", small))
-
-        pass_rows = [[
-            make_para("Pass ID", small),
-            make_para("Setup", small),
-            make_para("Gain", small),
-            make_para("AOS", small),
-            make_para("CulmAz", small),
-            make_para("LOS", small),
-            make_para("CulmEl", small),
-            make_para("Score", small),
-            make_para("Sync s", small),
-            make_para("1st Sync", small),
-            make_para("Drops", small),
-            make_para("SNR", small),
-            make_para("BER", small),
-        ]]
-        for p in group["passes"]:
-            pass_rows.append([
-                make_para(p["pass_id"], small),
-                make_para(str(p["setup_id"]), small),
-                make_para(fmt(p["gain"], 1), small),
-                make_para(fmt(p["aos_azimuth_deg"], 1), small),
-                make_para(fmt(p["culmination_azimuth_deg"], 1), small),
-                make_para(fmt(p["los_azimuth_deg"], 1), small),
-                make_para(fmt(p["culmination_elevation_deg"], 1), small),
-                make_para(fmt_int(p["score"]), small),
-                make_para(fmt(p["total_deframer_synced_seconds"], 1), small),
-                make_para(fmt(p["first_deframer_sync_delay_seconds"], 1), small),
-                make_para(str(p["sync_drop_count"]), small),
-                make_para(fmt(p["median_snr_synced"], 2), small),
-                make_para(fmt(p["median_ber_synced"], 4), small),
-            ])
-        add_table(
-            story, pass_rows,
-            [62, 14, 14, 16, 16, 16, 18, 16, 18, 18, 14, 16, 18],
-            font_size=7,
-        )
-        story.append(Spacer(1, 3 * mm))
-
-        story.append(Paragraph("Setup comparison within this group", small))
-        setup_rows = [[
-            make_para("Setup", small),
-            make_para("Passes", small),
-            make_para("Never synced", small),
-            make_para("Avg Score", small),
-            make_para("Avg Sync s", small),
-            make_para("Avg 1st Sync (n)", small),
-            make_para("Avg Drops", small),
-            make_para("Avg SNR (n)", small),
-            make_para("Avg BER (n)", small),
-            make_para("Configuration", small),
-        ]]
-        for s in group["setup_summaries"]:
-            setup_rows.append([
-                make_para(str(s["setup_id"]), small),
-                make_para(str(s["pass_count"]), small),
-                make_para(str(s["passes_never_synced"]), small),
-                make_para(fmt_int(s["avg_score"]), small),
-                make_para(fmt(s["avg_total_deframer_synced_seconds"], 1), small),
-                make_para(
-                    f"{fmt(s['avg_first_deframer_sync_delay_seconds'], 1)} "
-                    f"(n={s['first_sync_sample_count']})",
-                    small,
-                ),
-                make_para(fmt(s["avg_sync_drop_count"], 2), small),
-                make_para(
-                    f"{fmt(s['avg_median_snr_synced'], 2)} (n={s['snr_sample_count']})",
-                    small,
-                ),
-                make_para(
-                    f"{fmt(s['avg_median_ber_synced'], 4)} (n={s['ber_sample_count']})",
-                    small,
-                ),
-                make_para(s["setup_fingerprint"], small),
-            ])
-        add_table(
-            story, setup_rows,
-            [14, 14, 18, 16, 18, 28, 16, 24, 24, 118],
-            font_size=7,
-        )
-        story.append(Spacer(1, 4 * mm))
+        story.append(Paragraph(heading, h2))
+        _pdf_group_pass_table(story, group, small)
+        _pdf_group_setup_table(story, group, small)
 
         if idx != len(groups) - 1:
             story.append(PageBreak())
 
 
+def _span_text(span: dict[str, Any], name: str) -> str:
+    return f"{fmt(span[name + '_min'], 1)} .. {fmt(span[name + '_max'], 1)}"
+
+
+def _pdf_group_meta_table(story, group, small):
+    span = group["geometry_span"]
+    meta_rows = kv_rows([
+        ("Property", "Value"),
+        ("Pass count", str(group["pass_count"])),
+        ("Setup count", str(group["setup_count"])),
+        ("Setup IDs", ", ".join(str(x) for x in group["setup_ids"])),
+        ("AOS azimuth span [deg]", _span_text(span, "aos_azimuth")),
+        ("LOS azimuth span [deg]", _span_text(span, "los_azimuth")),
+        ("Culmination azimuth span [deg]", _span_text(span, "culmination_azimuth")),
+        ("Culmination elevation span [deg]", _span_text(span, "culmination_elevation")),
+        ("Evaluable", str(group["evaluable"])),
+        ("Winner setup_id",
+         str(group["winner_setup_id"]) if group["winner_setup_id"] is not None else "-"),
+        ("Evaluation note", group["evaluation_note"]),
+    ], small)
+    add_table(story, meta_rows, [70, 170], font_size=7.5)
+    story.append(Spacer(1, 3 * mm))
+
+
+def _pdf_group_skyplot(story, group, small, doc):
+    """Append the group's skyplot, scaled down to fit the rest of the page."""
+    skyplot = group.get("skyplot_path")
+    if not (skyplot and os.path.exists(skyplot)):
+        return
+
+    story.append(Paragraph("Skyplot of passes in this group", small))
+    story.append(Spacer(1, 1 * mm))
+
+    img = RLImage(skyplot)
+    available_width = doc.width
+    available_height = doc.height - 35 * mm
+    scale = min(
+        available_width / img.drawWidth,
+        available_height / img.drawHeight,
+        1.0,
+    )
+    img.drawWidth *= scale
+    img.drawHeight *= scale
+    story.append(img)
+    story.append(Spacer(1, 2 * mm))
+
+
+def _pdf_group_pass_table(story, group, small):
+    story.append(Paragraph("Passes in this group", small))
+
+    pass_rows = [header_row(
+        ["Pass ID", "Setup", "Gain", "AOS", "CulmAz", "LOS", "CulmEl",
+         "Score", "Sync s", "1st Sync", "Drops", "SNR", "BER"],
+        small,
+    )]
+    for p in group["passes"]:
+        pass_rows.append([
+            make_para(p["pass_id"], small),
+            make_para(str(p["setup_id"]), small),
+            make_para(fmt(p["gain"], 1), small),
+            make_para(fmt(p["aos_azimuth_deg"], 1), small),
+            make_para(fmt(p["culmination_azimuth_deg"], 1), small),
+            make_para(fmt(p["los_azimuth_deg"], 1), small),
+            make_para(fmt(p["culmination_elevation_deg"], 1), small),
+            make_para(fmt_int(p["score"]), small),
+            make_para(fmt(p["total_deframer_synced_seconds"], 1), small),
+            make_para(fmt(p["first_deframer_sync_delay_seconds"], 1), small),
+            make_para(str(p["sync_drop_count"]), small),
+            make_para(fmt(p["median_snr_synced"], 2), small),
+            make_para(fmt(p["median_ber_synced"], 4), small),
+        ])
+    add_table(
+        story, pass_rows,
+        [62, 14, 14, 16, 16, 16, 18, 16, 18, 18, 14, 16, 18],
+        font_size=7,
+    )
+    story.append(Spacer(1, 3 * mm))
+
+
+def _pdf_group_setup_table(story, group, small):
+    story.append(Paragraph("Setup comparison within this group", small))
+    setup_rows = [header_row(
+        ["Setup", "Passes", "Never synced", "Avg Score", "Avg Sync s",
+         "Avg 1st Sync (n)", "Avg Drops", "Avg SNR (n)", "Avg BER (n)", "Configuration"],
+        small,
+    )]
+    for s in group["setup_summaries"]:
+        setup_rows.append([
+            make_para(str(s["setup_id"]), small),
+            make_para(str(s["pass_count"]), small),
+            make_para(str(s["passes_never_synced"]), small),
+            make_para(fmt_int(s["avg_score"]), small),
+            make_para(fmt(s["avg_total_deframer_synced_seconds"], 1), small),
+            make_para(
+                f"{fmt(s['avg_first_deframer_sync_delay_seconds'], 1)} "
+                f"(n={s['first_sync_sample_count']})",
+                small,
+            ),
+            make_para(fmt(s["avg_sync_drop_count"], 2), small),
+            make_para(
+                f"{fmt(s['avg_median_snr_synced'], 2)} (n={s['snr_sample_count']})",
+                small,
+            ),
+            make_para(
+                f"{fmt(s['avg_median_ber_synced'], 4)} (n={s['ber_sample_count']})",
+                small,
+            ),
+            make_para(s["setup_fingerprint"], small),
+        ])
+    add_table(
+        story, setup_rows,
+        [14, 14, 18, 16, 18, 28, 16, 24, 24, 118],
+        font_size=7,
+    )
+    story.append(Spacer(1, 4 * mm))
+
+
 # --- Main --------------------------------------------------------------------
+
+def _load_scored_metrics(db_path: str, settings: dict[str, Any]) -> list[PassMetrics] | None:
+    """Load all passes from the DB and score them; None (after logging) on failure."""
+    if not os.path.exists(db_path):
+        logger.error("database not found: %s", db_path)
+        return None
+
+    try:
+        metrics_all = load_metrics_from_db(db_path)
+    except RuntimeError as e:
+        logger.exception("failed to load metrics: %s", e)
+        return None
+
+    if not metrics_all:
+        logger.error("no usable pass metrics found in database")
+        return None
+
+    return score_metrics_list(metrics_all, settings)
+
+
+def _build_reportable_groups(
+    metrics_all: list[PassMetrics],
+    settings: dict[str, Any],
+    min_setups: int,
+) -> list[list[PassMetrics]] | None:
+    """Similar-pass groups worth reporting; None (after logging) if there are none."""
+    groups = build_similar_pass_groups(metrics_all, settings)
+    if not groups:
+        logger.error("no similar-pass groups with more than one member found")
+        return None
+
+    # Pre-filter: only keep groups that already have >= min_setups distinct
+    # setups. Skipping the rest avoids launching the expensive skyplot
+    # subprocess for groups that will be dropped anyway.
+    filtered_groups = [
+        g for g in groups
+        if len({m.setup_id for m in g}) >= min_setups
+    ]
+
+    if not filtered_groups:
+        logger.error("no reportable groups with at least %d setups found", min_setups)
+        return None
+
+    return filtered_groups
+
+
+def _prepare_output_dirs(settings: dict[str, Any], args: argparse.Namespace) -> tuple[Path, Path | None]:
+    """Create and return (output_dir, plot_dir); plot_dir is None when skyplots are off."""
+    output_dir = Path(settings["output_dir"])
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    plot_dir: Path | None = None
+    if not args.no_skyplots and not args.json_only:
+        plot_dir = output_dir / "group_skyplots"
+        plot_dir.mkdir(parents=True, exist_ok=True)
+
+    return output_dir, plot_dir
+
+
+def _write_reports(output_dir: Path, payload: dict[str, Any], json_only: bool) -> bool:
+    """Write the JSON and (unless *json_only*) PDF report; False (after logging) on failure."""
+    json_report = output_dir / REPORT_JSON_NAME
+    try:
+        write_report_json(str(json_report), payload)
+    except OSError as e:
+        logger.exception("failed to write JSON report: %s", e)
+        return False
+    logger.info("wrote: %s", json_report)
+
+    if not json_only:
+        pdf_report = output_dir / REPORT_PDF_NAME
+        try:
+            write_report_pdf(str(pdf_report), payload)
+        except Exception as e:
+            logger.exception("failed to write PDF report: %s", e)
+            return False
+        logger.info("wrote: %s", pdf_report)
+
+    return True
+
+
+def _log_summary(payload: dict[str, Any]) -> None:
+    logger.info("total passes analyzed: %d", payload["total_passes_analyzed"])
+    logger.info("candidate passes: %d", payload["candidate_passes"])
+    logger.info("total groups: %d", payload["global_summary"]["total_groups"])
+    logger.info("evaluable groups: %d", payload["global_summary"]["evaluable_groups"])
+
 
 def main() -> int:
     args = parse_args()
-    config_path = get_config_path(args.config)
+    config_path = resolve_config_path(args.config)
 
     try:
         config = read_config(config_path)
-    except ConfigError as e:
-        print(f"[optimize_reception] CONFIG ERROR: {e}", file=sys.stderr)
-        return 2
-
-    try:
         settings = load_optimizer_settings(config_path, config)
     except ConfigError as e:
         print(f"[optimize_reception] CONFIG ERROR: {e}", file=sys.stderr)
@@ -1319,55 +1421,22 @@ def main() -> int:
         return 0
 
     db_path = config["paths"]["reception_db_file"]
-    if not os.path.exists(db_path):
-        logger.error("database not found: %s", db_path)
+    metrics_all = _load_scored_metrics(db_path, settings)
+    if metrics_all is None:
         return 1
 
-    try:
-        metrics_all = load_metrics_from_db(db_path)
-    except RuntimeError as e:
-        logger.exception("failed to load metrics: %s", e)
+    groups = _build_reportable_groups(metrics_all, settings, args.min_setups_per_group)
+    if groups is None:
         return 1
 
-    if not metrics_all:
-        logger.error("no usable pass metrics found in database")
-        return 1
-
-    metrics_all = score_metrics_list(metrics_all, settings)
-
-    groups = build_similar_pass_groups(metrics_all, settings)
-    if not groups:
-        logger.error("no similar-pass groups with more than one member found")
-        return 1
-
-    # Pre-filter: only keep groups that already have >= min_setups distinct
-    # setups. Skipping the rest avoids launching the expensive skyplot
-    # subprocess for groups that will be dropped anyway.
-    filtered_groups = []
-    for g in groups:
-        distinct_setups = {m.setup_id for m in g}
-        if len(distinct_setups) >= args.min_setups_per_group:
-            filtered_groups.append(g)
-
-    if not filtered_groups:
-        logger.error("no reportable groups with at least %d setups found", args.min_setups_per_group)
-        return 1
-
-    output_dir = Path(settings["output_dir"])
-    output_dir.mkdir(parents=True, exist_ok=True)
-
-    plot_dir: Path | None = None
-    if not args.no_skyplots and not args.json_only:
-        plot_dir = output_dir / "group_skyplots"
-        plot_dir.mkdir(parents=True, exist_ok=True)
-
+    output_dir, plot_dir = _prepare_output_dirs(settings, args)
     base_dir = Path(__file__).resolve().parent.parent
 
     try:
         group_reports = evaluate_groups(
-            filtered_groups, settings,
+            groups, settings,
             args.min_passes_per_group, args.min_setups_per_group,
-            plot_dir, base_dir,
+            plot_dir, base_dir, db_path,
         )
     except Exception as e:
         logger.exception("group evaluation failed: %s", e)
@@ -1382,28 +1451,10 @@ def main() -> int:
         args.min_passes_per_group, args.min_setups_per_group,
     )
 
-    json_report = output_dir / REPORT_JSON_NAME
-    try:
-        write_report_json(str(json_report), payload)
-    except OSError as e:
-        logger.exception("failed to write JSON report: %s", e)
+    if not _write_reports(output_dir, payload, args.json_only):
         return 1
-    logger.info("wrote: %s", json_report)
 
-    if not args.json_only:
-        pdf_report = output_dir / REPORT_PDF_NAME
-        try:
-            write_report_pdf(str(pdf_report), payload)
-        except Exception as e:
-            logger.exception("failed to write PDF report: %s", e)
-            return 1
-        logger.info("wrote: %s", pdf_report)
-
-    logger.info("total passes analyzed: %d", payload["total_passes_analyzed"])
-    logger.info("candidate passes: %d", payload["candidate_passes"])
-    logger.info("total groups: %d", payload["global_summary"]["total_groups"])
-    logger.info("evaluable groups: %d", payload["global_summary"]["evaluable_groups"])
-
+    _log_summary(payload)
     return 0
 
 

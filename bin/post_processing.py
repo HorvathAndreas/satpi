@@ -25,12 +25,12 @@ import logging
 import os
 import subprocess
 import sys
-from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Dict, Iterator, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 sys.path.insert(0, str(Path(__file__).parent.parent / "lib"))
 from read_config import read_config, ConfigError
+from log_setup import configure_logger, pass_log_file
 
 
 logger = logging.getLogger("satpi.post_processing")
@@ -68,36 +68,7 @@ RCLONE_LINK_TIMEOUT_SECONDS = 60
 
 def setup_logger(log_file: Optional[str] = None) -> None:
     """Setup logging to stderr and optionally to file."""
-    logger.setLevel(logging.INFO)
-    logger.handlers.clear()
-
-    fmt = logging.Formatter("%(asctime)s [%(levelname)s] %(message)s")
-
-    ch = logging.StreamHandler()
-    ch.setFormatter(fmt)
-    logger.addHandler(ch)
-
-    if log_file:
-        fh = logging.FileHandler(log_file)
-        fh.setFormatter(fmt)
-        logger.addHandler(fh)
-
-
-@contextmanager
-def _pass_log_file(pass_dir: str) -> Iterator[str]:
-    """Attach a per-pass FileHandler that writes to <pass_dir>/post_processing.log
-    for the duration of the with-block. Lets us co-locate logs with the data
-    so each pass directory becomes self-contained forensics."""
-    log_path = os.path.join(pass_dir, "post_processing.log")
-    fmt = logging.Formatter("%(asctime)s [%(levelname)s] %(message)s")
-    fh = logging.FileHandler(log_path)
-    fh.setFormatter(fmt)
-    logger.addHandler(fh)
-    try:
-        yield log_path
-    finally:
-        logger.removeHandler(fh)
-        fh.close()
+    configure_logger(logger, log_file=log_file)
 
 
 def _run_with_timeout(
@@ -705,7 +676,7 @@ def main() -> int:
     for pass_id, pass_dir in passes_to_process:
         # Attach per-pass file logger so all output for this pass lands in
         # <pass_dir>/post_processing.log alongside the data.
-        with _pass_log_file(pass_dir):
+        with pass_log_file(logger, pass_dir, "post_processing.log"):
             logger.info("─" * 60)
             logger.info("Processing: %s", pass_id)
 

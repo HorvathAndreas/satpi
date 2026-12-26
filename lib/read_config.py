@@ -28,8 +28,6 @@ from parse_frequency import parse_frequency
 class ConfigError(Exception):
     pass
 
-_parse_frequency = parse_frequency
-
 # --- Known keys (for drift detection) ---------------------------------------
 
 # Keys this parser actually reads, per section. Extra keys in the INI trigger
@@ -165,6 +163,21 @@ def _parse_channels(spec: str) -> List[int]:
 # --- Public entry point ------------------------------------------------------
 
 def read_config(path: str) -> Dict[str, Any]:
+    parser = _load_parser(path)
+
+    errors: List[str] = []
+    _check_unknown_keys(parser, errors)
+    cfg = _parse_sections(parser, errors)
+    _validate_config(cfg, errors)
+
+    if errors:
+        joined = "\n  - ".join(errors)
+        raise ConfigError(f"Config problems in {path}:\n  - {joined}")
+
+    return cfg
+
+
+def _load_parser(path: str) -> configparser.ConfigParser:
     if not os.path.exists(path):
         raise ConfigError(
             f"Config file not found: {path}\n"
@@ -183,12 +196,17 @@ def read_config(path: str) -> Dict[str, Any]:
         raise ConfigError(f"Cannot read config {path}: {e}") from e
     except configparser.Error as e:
         raise ConfigError(f"Invalid config syntax in {path}: {e}") from e
+    return parser
 
-    errors: List[str] = []
-    _check_unknown_keys(parser, errors)
 
+def _parse_sections(
+    parser: configparser.ConfigParser, errors: List[str]
+) -> Dict[str, Any]:
+    """Run all section parsers; a section that fails is reported and left out of the result."""
     cfg: Dict[str, Any] = {}
-    _SECTION_PARSERS = [
+
+    # (cfg key, parser function, extra arguments) — always parsed, in this order.
+    section_parsers = [
         ("station",              _parse_station,              []),
         ("qth",                  _parse_qth,                  [errors]),
         ("paths",                _parse_paths,                []),
@@ -207,7 +225,7 @@ def read_config(path: str) -> Dict[str, Any]:
         ("optimize_reception",   _parse_optimize_reception,   []),
         ("processing_thresholds", _parse_processing_thresholds, [errors]),
     ]
-    for key, fn, extra in _SECTION_PARSERS:
+    for key, fn, extra in section_parsers:
         try:
             cfg[key] = fn(parser, *extra)
         except configparser.NoOptionError as e:
@@ -217,23 +235,18 @@ def read_config(path: str) -> Dict[str, Any]:
         except ValueError as e:
             errors.append(f"[{key}] invalid value: {e}")
 
-    if parser.has_section("loxone"):
+    # Optional sections: only present in the result if the INI has them.
+    optional_parsers = [
+        ("loxone",      _parse_loxone),
+        ("noise_floor", _parse_noise_floor),
+    ]
+    for key, fn in optional_parsers:
+        if not parser.has_section(key):
+            continue
         try:
-            cfg["loxone"] = _parse_loxone(parser)
+            cfg[key] = fn(parser)
         except (configparser.NoOptionError, configparser.NoSectionError, ValueError) as e:
-            errors.append(f"[loxone]: {e}")
-
-    if parser.has_section("noise_floor"):
-        try:
-            cfg["noise_floor"] = _parse_noise_floor(parser)
-        except (configparser.NoOptionError, configparser.NoSectionError, ValueError) as e:
-            errors.append(f"[noise_floor]: {e}")
-
-    _validate_config(cfg, errors)
-
-    if errors:
-        joined = "\n  - ".join(errors)
-        raise ConfigError(f"Config problems in {path}:\n  - {joined}")
+            errors.append(f"[{key}]: {e}")
 
     return cfg
 
@@ -265,7 +278,7 @@ def _parse_qth(p: configparser.ConfigParser, errors: List[str]) -> Dict[str, Any
 def _parse_paths(p: configparser.ConfigParser) -> Dict[str, Any]:
     base_dir = os.path.abspath(os.path.expanduser(p.get("paths", "base_dir").strip()))
 
-    def rel(key: str, fallback: str = "") -> str:
+    def rel(key: str, fallback: str) -> str:
         return _resolve_path(base_dir, p.get("paths", key, fallback=fallback))
 
     return {
@@ -278,9 +291,9 @@ def _parse_paths(p: configparser.ConfigParser) -> Dict[str, Any]:
         "generated_units_dir": rel("generated_units_dir", fallback="results/generated_units"),
         "tle_file": rel("tle_file", fallback="results/tle/weather.tle"),
         "reception_db_file": rel("reception_db_file", fallback="results/database/reception.db"),
-        "satdump_bin": _resolve_path(base_dir, p.get("paths", "satdump_bin", fallback="/usr/bin/satdump")),
-        "mail_bin": _resolve_path(base_dir, p.get("paths", "mail_bin", fallback="/usr/bin/msmtp")),
-        "python_bin": _resolve_path(base_dir, p.get("paths", "python_bin", fallback="/usr/bin/python3")),
+        "satdump_bin": rel("satdump_bin", fallback="/usr/bin/satdump"),
+        "mail_bin": rel("mail_bin", fallback="/usr/bin/msmtp"),
+        "python_bin": rel("python_bin", fallback="/usr/bin/python3"),
     }
 
 
@@ -301,93 +314,110 @@ def _parse_satellites(
         if not section.startswith("satellite."):
             continue
         name = section.split(".", 1)[1]
-        s = p[section]
 
         try:
-            # Parse frequency (supports units: MHz, kHz, GHz, Hz)
-            freq_str = s.get("frequency", "").strip()
-            if not freq_str:
-                errors.append(f"satellite '{name}': frequency is required")
-                continue
-            try:
-                frequency_hz = _parse_frequency(freq_str)
-            except ValueError as e:
-                errors.append(f"satellite '{name}': {e}")
-                continue
-
-            # Parse bandwidth (supports units: MHz, kHz, Hz)
-            bw_str = s.get("bandwidth", "").strip()
-            if not bw_str:
-                errors.append(f"satellite '{name}': bandwidth is required")
-                continue
-            try:
-                bandwidth_hz = _parse_frequency(bw_str)
-            except ValueError as e:
-                errors.append(f"satellite '{name}': {e}")
-                continue
-
-            # Parse pipeline
-            pipeline = s.get("pipeline", "").strip()
-            if not pipeline:
-                errors.append(f"satellite '{name}': pipeline is required")
-                continue
-
-            # Parse pass_direction
-            direction = s.get("pass_direction", "all").strip().lower()
-            if direction not in VALID_DIRECTIONS:
-                errors.append(f"satellite '{name}': invalid pass_direction '{direction}'")
-                direction = "all"
-
-            # Parse pass_timeslot
-            timeslot = s.get("pass_timeslot", "all").strip().lower()
-            if timeslot not in VALID_TIMESLOTS_PRESETS:
-                # Check if it's a valid time range format HHmm-HHmm
-                if "-" in timeslot:
-                    try:
-                        parts = timeslot.split("-")
-                        if len(parts) == 2:
-                            start_hm = int(parts[0])
-                            end_hm = int(parts[1])
-                            start_hh, start_mm = divmod(start_hm, 100)
-                            end_hh, end_mm = divmod(end_hm, 100)
-                            if not (0 <= start_hh <= 23 and 0 <= start_mm <= 59 and
-                                    0 <= end_hh <= 23 and 0 <= end_mm <= 59):
-                                errors.append(f"satellite '{name}': invalid pass_timeslot time range '{timeslot}'")
-                                timeslot = "all"
-                        else:
-                            errors.append(f"satellite '{name}': invalid pass_timeslot format '{timeslot}'")
-                            timeslot = "all"
-                    except ValueError:
-                        errors.append(f"satellite '{name}': invalid pass_timeslot format '{timeslot}'")
-                        timeslot = "all"
-                else:
-                    errors.append(f"satellite '{name}': invalid pass_timeslot '{timeslot}'")
-                    timeslot = "all"
-
-            # Parse other fields
-            enabled = s.getboolean("enabled", fallback=True)
-            min_elevation = s.getint("min_elevation_deg", fallback=0)
-            norad_id = s.getint("norad_id", fallback=0)
-            if norad_id == 0:
-                errors.append(f"satellite '{name}': norad_id is missing or 0 (required for N2YO/GP_JSON TLE sources)")
-
-            satellites.append({
-                "name": name,
-                "enabled": enabled,
-                "norad_id": norad_id,
-                "min_elevation": min_elevation,
-                "frequency": frequency_hz,
-                "bandwidth": bandwidth_hz,
-                "pipeline": pipeline,
-                "pass_direction": direction,
-                "pass_timeslot": timeslot,
-            })
-
+            satellite = _parse_satellite(name, p[section], errors)
         except (configparser.NoOptionError, ValueError) as e:
             errors.append(f"satellite '{name}': {e}")
             continue
+        if satellite is not None:
+            satellites.append(satellite)
 
     return satellites
+
+
+def _parse_satellite(
+    name: str, s: configparser.SectionProxy, errors: List[str]
+) -> Optional[Dict[str, Any]]:
+    """Parse one [satellite.<name>] section.
+
+    Returns None (with the reason recorded in *errors*) if a required value
+    is missing or unparseable, so that the satellite is left out.
+    """
+    # Frequency and bandwidth support units: MHz, kHz, GHz, Hz
+    frequency_hz = _parse_satellite_frequency(name, s, "frequency", errors)
+    if frequency_hz is None:
+        return None
+    bandwidth_hz = _parse_satellite_frequency(name, s, "bandwidth", errors)
+    if bandwidth_hz is None:
+        return None
+
+    pipeline = s.get("pipeline", "").strip()
+    if not pipeline:
+        errors.append(f"satellite '{name}': pipeline is required")
+        return None
+
+    direction = s.get("pass_direction", "all").strip().lower()
+    if direction not in VALID_DIRECTIONS:
+        errors.append(f"satellite '{name}': invalid pass_direction '{direction}'")
+        direction = "all"
+
+    timeslot = _check_pass_timeslot(
+        name, s.get("pass_timeslot", "all").strip().lower(), errors
+    )
+
+    enabled = s.getboolean("enabled", fallback=True)
+    min_elevation = s.getint("min_elevation_deg", fallback=0)
+    norad_id = s.getint("norad_id", fallback=0)
+    if norad_id == 0:
+        errors.append(f"satellite '{name}': norad_id is missing or 0 (required for N2YO/GP_JSON TLE sources)")
+
+    return {
+        "name": name,
+        "enabled": enabled,
+        "norad_id": norad_id,
+        "min_elevation": min_elevation,
+        "frequency": frequency_hz,
+        "bandwidth": bandwidth_hz,
+        "pipeline": pipeline,
+        "pass_direction": direction,
+        "pass_timeslot": timeslot,
+    }
+
+
+def _parse_satellite_frequency(
+    name: str, s: configparser.SectionProxy, key: str, errors: List[str]
+) -> Optional[int]:
+    """Read the required frequency-like option *key* in Hz; None (error recorded) if missing or invalid."""
+    value = s.get(key, "").strip()
+    if not value:
+        errors.append(f"satellite '{name}': {key} is required")
+        return None
+    try:
+        return parse_frequency(value)
+    except ValueError as e:
+        errors.append(f"satellite '{name}': {e}")
+        return None
+
+
+def _check_pass_timeslot(name: str, timeslot: str, errors: List[str]) -> str:
+    """Return *timeslot* if it is a preset or a valid HHmm-HHmm range; else record an error and return "all"."""
+    if timeslot in VALID_TIMESLOTS_PRESETS:
+        return timeslot
+
+    if "-" not in timeslot:
+        errors.append(f"satellite '{name}': invalid pass_timeslot '{timeslot}'")
+        return "all"
+
+    parts = timeslot.split("-")
+    if len(parts) != 2:
+        errors.append(f"satellite '{name}': invalid pass_timeslot format '{timeslot}'")
+        return "all"
+    try:
+        start_hm = int(parts[0])
+        end_hm = int(parts[1])
+    except ValueError:
+        errors.append(f"satellite '{name}': invalid pass_timeslot format '{timeslot}'")
+        return "all"
+
+    start_hh, start_mm = divmod(start_hm, 100)
+    end_hh, end_mm = divmod(end_hm, 100)
+    if not (0 <= start_hh <= 23 and 0 <= start_mm <= 59 and
+            0 <= end_hh <= 23 and 0 <= end_mm <= 59):
+        errors.append(f"satellite '{name}': invalid pass_timeslot time range '{timeslot}'")
+        return "all"
+
+    return timeslot
 
 
 def _parse_scheduling(p: configparser.ConfigParser, errors: List[str]) -> Dict[str, Any]:
@@ -540,17 +570,17 @@ def _parse_loxone(p: configparser.ConfigParser) -> Dict[str, Any]:
 
 def _parse_noise_floor(p: configparser.ConfigParser) -> Dict[str, Any]:
     # Parse center_freq, bandwidth, and bin_size with flexible units
-    center_freq_hz = _parse_frequency(p.get("noise_floor", "center_freq", fallback="137.9 MHz"))
-    bandwidth_hz = _parse_frequency(p.get("noise_floor", "bandwidth", fallback="0.4 MHz"))
-    bin_size_hz = _parse_frequency(p.get("noise_floor", "bin_size", fallback="10 kHz"))
+    center_freq_hz = parse_frequency(p.get("noise_floor", "center_freq", fallback="137.9 MHz"))
+    bandwidth_hz = parse_frequency(p.get("noise_floor", "bandwidth", fallback="0.4 MHz"))
+    bin_size_hz = parse_frequency(p.get("noise_floor", "bin_size", fallback="10 kHz"))
 
     # Parse optional freq_start and freq_end if present
     freq_start = None
     freq_end = None
     if p.has_option("noise_floor", "freq_start"):
-        freq_start = _parse_frequency(p.get("noise_floor", "freq_start"))
+        freq_start = parse_frequency(p.get("noise_floor", "freq_start"))
     if p.has_option("noise_floor", "freq_end"):
-        freq_end = _parse_frequency(p.get("noise_floor", "freq_end"))
+        freq_end = parse_frequency(p.get("noise_floor", "freq_end"))
 
     return {
         "measurement_duration": p.getint("noise_floor", "measurement_duration", fallback=600),
@@ -579,93 +609,31 @@ def _parse_processing_thresholds(
     reception.json (e.g. '*_lrpt' -> 'lrpt').
 
     If the section is missing, sensible defaults are returned with no
-    pipeline configured.
+    pipeline configured (every read below falls back to its default).
     """
-    if not p.has_section("processing_thresholds"):
-        return {
-            "score_fair": 40.0,
-            "score_good": 70.0,
-            "channel_stddev_fair": 5.0,
-            "channel_stddev_good": 20.0,
-            "channel_range_fair": 30,
-            "channel_range_good": 80,
-            "pipelines": {},
-        }
-
     def f(key: str, default: float) -> float:
         return p.getfloat("processing_thresholds", key, fallback=default)
 
     def i(key: str, default: int) -> int:
         return p.getint("processing_thresholds", key, fallback=default)
 
-    def s(key: str, default: str = "") -> str:
-        return p.get("processing_thresholds", key, fallback=default).strip()
-
     score_fair = f("score_fair", 40.0)
     score_good = f("score_good", 70.0)
-    if score_fair >= score_good:
-        errors.append(
-            f"[processing_thresholds] score_fair ({score_fair}) "
-            f"must be < score_good ({score_good})"
-        )
+    _check_fair_below_good("score", score_fair, score_good, errors)
 
     ch_stddev_fair = f("channel_stddev_fair", 5.0)
     ch_stddev_good = f("channel_stddev_good", 20.0)
-    if ch_stddev_fair >= ch_stddev_good:
-        errors.append(
-            f"[processing_thresholds] channel_stddev_fair ({ch_stddev_fair}) "
-            f"must be < channel_stddev_good ({ch_stddev_good})"
-        )
+    _check_fair_below_good("channel_stddev", ch_stddev_fair, ch_stddev_good, errors)
 
     ch_range_fair = i("channel_range_fair", 30)
     ch_range_good = i("channel_range_good", 80)
-    if ch_range_fair >= ch_range_good:
-        errors.append(
-            f"[processing_thresholds] channel_range_fair ({ch_range_fair}) "
-            f"must be < channel_range_good ({ch_range_good})"
-        )
+    _check_fair_below_good("channel_range", ch_range_fair, ch_range_good, errors)
 
     pipelines: Dict[str, Dict[str, Any]] = {}
     for prefix in ("lrpt", "hrpt"):
-        pdir = s(f"{prefix}_dir")
-        pchan_str = s(f"{prefix}_channels")
-        if not pdir and not pchan_str:
-            # Neither configured — pipeline not in use here, skip silently.
-            continue
-        if not pdir:
-            errors.append(
-                f"[processing_thresholds] {prefix}_dir is missing while "
-                f"{prefix}_channels is set"
-            )
-            continue
-        try:
-            channels = _parse_channels(pchan_str)
-        except ValueError as e:
-            errors.append(
-                f"[processing_thresholds] invalid {prefix}_channels '{pchan_str}': {e}"
-            )
-            channels = []
-        if not channels:
-            errors.append(
-                f"[processing_thresholds] {prefix}_channels yielded no channels"
-            )
-        tol = i(f"{prefix}_tolerate_missing_channel", 0)
-        if tol < 0:
-            errors.append(
-                f"[processing_thresholds] {prefix}_tolerate_missing_channel "
-                f"must be >= 0"
-            )
-            tol = 0
-        if channels and tol > len(channels):
-            errors.append(
-                f"[processing_thresholds] {prefix}_tolerate_missing_channel "
-                f"({tol}) exceeds number of channels ({len(channels)})"
-            )
-        pipelines[prefix] = {
-            "dir": pdir,
-            "channels": channels,
-            "tolerate_missing_channel": tol,
-        }
+        pipeline = _parse_threshold_pipeline(p, prefix, errors)
+        if pipeline is not None:
+            pipelines[prefix] = pipeline
 
     return {
         "score_fair": score_fair,
@@ -678,6 +646,67 @@ def _parse_processing_thresholds(
     }
 
 
+def _check_fair_below_good(name: str, fair: float, good: float, errors: List[str]) -> None:
+    if fair >= good:
+        errors.append(
+            f"[processing_thresholds] {name}_fair ({fair}) "
+            f"must be < {name}_good ({good})"
+        )
+
+
+def _parse_threshold_pipeline(
+    p: configparser.ConfigParser, prefix: str, errors: List[str]
+) -> Optional[Dict[str, Any]]:
+    """Parse the <prefix>_dir / _channels / _tolerate_missing_channel group.
+
+    Returns None if the pipeline is not configured or has no directory.
+    """
+    pdir = p.get("processing_thresholds", f"{prefix}_dir", fallback="").strip()
+    pchan_str = p.get("processing_thresholds", f"{prefix}_channels", fallback="").strip()
+    if not pdir and not pchan_str:
+        # Neither configured — pipeline not in use here, skip silently.
+        return None
+    if not pdir:
+        errors.append(
+            f"[processing_thresholds] {prefix}_dir is missing while "
+            f"{prefix}_channels is set"
+        )
+        return None
+
+    try:
+        channels = _parse_channels(pchan_str)
+    except ValueError as e:
+        errors.append(
+            f"[processing_thresholds] invalid {prefix}_channels '{pchan_str}': {e}"
+        )
+        channels = []
+    if not channels:
+        errors.append(
+            f"[processing_thresholds] {prefix}_channels yielded no channels"
+        )
+
+    tol = p.getint(
+        "processing_thresholds", f"{prefix}_tolerate_missing_channel", fallback=0
+    )
+    if tol < 0:
+        errors.append(
+            f"[processing_thresholds] {prefix}_tolerate_missing_channel "
+            f"must be >= 0"
+        )
+        tol = 0
+    if channels and tol > len(channels):
+        errors.append(
+            f"[processing_thresholds] {prefix}_tolerate_missing_channel "
+            f"({tol}) exceeds number of channels ({len(channels)})"
+        )
+
+    return {
+        "dir": pdir,
+        "channels": channels,
+        "tolerate_missing_channel": tol,
+    }
+
+
 def _validate_config(cfg: Dict[str, Any], errors: List[str]) -> None:
     satellites = cfg.get("satellites", [])
     if not satellites:
@@ -686,7 +715,7 @@ def _validate_config(cfg: Dict[str, Any], errors: List[str]) -> None:
 
 # --- CLI interface ----------------------------------------------------------
 
-def main():
+def _build_arg_parser() -> argparse.ArgumentParser:
     script_dir = os.path.dirname(os.path.abspath(__file__))
     default_config = os.path.abspath(os.path.join(script_dir, "..", "config", "config.ini"))
 
@@ -709,9 +738,53 @@ EXAMPLES:
     parser.add_argument("-k", "--key", metavar="KEY", help="Config key to query")
     parser.add_argument("--json", action="store_true", help="Output as JSON")
     parser.add_argument("-v", "--verbose", action="store_true", help="Verbose output")
+    return parser
 
+
+def _print_key(cfg: Dict[str, Any], section: str, key: str) -> int:
+    """Print one value of a dict section; returns the exit code."""
+    if section not in cfg or not isinstance(cfg[section], dict):
+        print(f"Error: Section '{section}' not found or is not a dict", file=sys.stderr)
+        return 1
+    if key not in cfg[section]:
+        print(f"Error: Key '{key}' not found in [{section}]", file=sys.stderr)
+        return 1
+    print(cfg[section][key])
+    return 0
+
+
+def _print_section(cfg: Dict[str, Any], section: str, as_json: bool) -> int:
+    """Print a whole section; returns the exit code."""
+    if section not in cfg:
+        print(f"Error: Section '{section}' not found", file=sys.stderr)
+        return 1
+    content = cfg[section]
+    if as_json:
+        print(json.dumps(content, indent=2, default=str))
+    elif isinstance(content, dict):
+        for k, v in content.items():
+            print(f"{k} = {v}")
+    elif isinstance(content, list):
+        for item in content:
+            print(item)
+    return 0
+
+
+def _print_summary(cfg: Dict[str, Any], config_path: str, verbose: bool) -> None:
+    if not verbose:
+        print("Config OK")
+        return
+    print("Configuration validated successfully")
+    print(f"Config file: {config_path}")
+    print("\nLoaded sections:")
+    for section in sorted(cfg.keys()):
+        if isinstance(cfg[section], (dict, list)):
+            print(f"  [{section}] - {len(cfg[section])} items")
+
+
+def main():
+    parser = _build_arg_parser()
     args = parser.parse_args()
-    config_path = args.config
 
     if args.key and not args.section:
         parser.error("--key requires --section")
@@ -721,50 +794,17 @@ EXAMPLES:
         sys.exit(1)
 
     try:
-        cfg = read_config(config_path)
-        if args.section:
-            if args.key:
-                if args.section in cfg and isinstance(cfg[args.section], dict):
-                    if args.key in cfg[args.section]:
-                        print(cfg[args.section][args.key])
-                    else:
-                        print(f"Error: Key '{args.key}' not found in [{args.section}]", file=sys.stderr)
-                        sys.exit(1)
-                else:
-                    print(f"Error: Section '{args.section}' not found or is not a dict", file=sys.stderr)
-                    sys.exit(1)
-            else:
-                if args.section in cfg:
-                    if args.json:
-                        print(json.dumps(cfg[args.section], indent=2, default=str))
-                    else:
-                        if isinstance(cfg[args.section], dict):
-                            for k, v in cfg[args.section].items():
-                                print(f"{k} = {v}")
-                        elif isinstance(cfg[args.section], list):
-                            for item in cfg[args.section]:
-                                print(item)
-                else:
-                    print(f"Error: Section '{args.section}' not found", file=sys.stderr)
-                    sys.exit(1)
-        else:
-            if args.verbose:
-                print("Configuration validated successfully")
-                print(f"Config file: {args.config}")
-                print("\nLoaded sections:")
-                for section in sorted(cfg.keys()):
-                    if isinstance(cfg[section], dict):
-                        print(f"  [{section}] - {len(cfg[section])} items")
-                    elif isinstance(cfg[section], list):
-                        print(f"  [{section}] - {len(cfg[section])} items")
-            else:
-                print("Config OK")
-
-        sys.exit(0)
-
+        cfg = read_config(args.config)
     except ConfigError as e:
         print(f"Config Error:\n{e}", file=sys.stderr)
         sys.exit(1)
+
+    if args.section and args.key:
+        sys.exit(_print_key(cfg, args.section, args.key))
+    if args.section:
+        sys.exit(_print_section(cfg, args.section, args.json))
+    _print_summary(cfg, args.config, args.verbose)
+    sys.exit(0)
 
 
 if __name__ == "__main__":

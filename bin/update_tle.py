@@ -23,9 +23,8 @@ import tempfile
 import time
 import argparse
 from datetime import datetime
-from logging.handlers import RotatingFileHandler
 from pathlib import Path
-from typing import Iterable, List, Sequence, Set, Tuple
+from typing import List, Sequence, Set, Tuple
 
 import json
 import requests
@@ -34,6 +33,8 @@ from urllib3.util.retry import Retry
 
 sys.path.insert(0, str(Path(__file__).parent.parent / "lib"))
 from read_config import read_config, ConfigError
+from log_setup import configure_logger
+from satpi_util import normalize_sat_name
 
 
 
@@ -55,23 +56,11 @@ logger = logging.getLogger("satpi.update")
 # --- Logging -----------------------------------------------------------------
 
 def setup_logging(log_dir: str) -> None:
-    os.makedirs(log_dir, exist_ok=True)
-    log_file = os.path.join(log_dir, "update_tle.log")
-
-    logger.setLevel(logging.INFO)
-    logger.handlers.clear()
-
-    formatter = logging.Formatter("%(asctime)s [%(levelname)s] %(message)s")
-
-    file_handler = RotatingFileHandler(
-        log_file, maxBytes=LOG_MAX_BYTES, backupCount=LOG_BACKUP_COUNT
+    configure_logger(
+        logger,
+        log_file=os.path.join(log_dir, "update_tle.log"),
+        max_bytes=LOG_MAX_BYTES, backup_count=LOG_BACKUP_COUNT,
     )
-    file_handler.setFormatter(formatter)
-    logger.addHandler(file_handler)
-
-    console_handler = logging.StreamHandler()
-    console_handler.setFormatter(formatter)
-    logger.addHandler(console_handler)
 
 
 # --- HTTP helpers ------------------------------------------------------------
@@ -374,10 +363,6 @@ def download_tle(url: str, target: str, tle_format: str = "TXT") -> None:
 
 
 # --- TLE parsing / filtering -------------------------------------------------
-
-def normalize_sat_name(name: str) -> str:
-    return " ".join(name.strip().upper().replace("-", " ").replace("_", " ").split())
-
 
 def _is_tle_line1(line: str) -> bool:
     return line.startswith("1 ") and len(line) >= 24

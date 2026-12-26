@@ -25,6 +25,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 sys.path.insert(0, str(Path(__file__).parent.parent / "lib"))
 from read_config import read_config, ConfigError
+from log_setup import configure_logger
 
 
 logger = logging.getLogger("satpi.receive_orchestrator")
@@ -42,13 +43,7 @@ def setup_logger() -> None:
     """Log to stderr only. systemd captures it via the unit's journal,
     and the per-script logs (receive_pass.log, post_processing.log) inside
     the pass directory cover the per-pass forensics."""
-    logger.setLevel(logging.INFO)
-    logger.handlers.clear()
-
-    fmt = logging.Formatter("%(asctime)s [%(levelname)s] %(message)s")
-    ch = logging.StreamHandler()
-    ch.setFormatter(fmt)
-    logger.addHandler(ch)
+    configure_logger(logger)
 
 
 def run_subprocess(

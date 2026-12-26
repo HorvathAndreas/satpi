@@ -9,6 +9,9 @@ Plot reception data from SQLite database:
 Can be called with either --pass-id (composite key) or individual
 --date / --start-time / --satellite parameters.
 
+With --pass-id-list (repeatable) and --output it draws one combined skyplot
+of several passes instead; optimize_reception.py uses this for its groups.
+
 Author: Andreas Horvath
 Project: satpi
 """
@@ -22,15 +25,17 @@ import sqlite3
 import sys
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List
 
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
+from matplotlib.lines import Line2D
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).parent.parent / "lib"))
 from read_config import read_config, ConfigError  # noqa: E402
+from log_setup import configure_logger
 
 logger = logging.getLogger("satpi.plot_reception")
 
@@ -38,12 +43,7 @@ logger = logging.getLogger("satpi.plot_reception")
 # --- Helpers -----------------------------------------------------------------
 
 def setup_logger(log_level: str = "INFO") -> None:
-    logger.setLevel(getattr(logging, log_level, logging.INFO))
-    logger.handlers.clear()
-    fmt = logging.Formatter("%(asctime)s [%(levelname)s] %(message)s")
-    ch = logging.StreamHandler()
-    ch.setFormatter(fmt)
-    logger.addHandler(ch)
+    configure_logger(logger, level=getattr(logging, log_level, logging.INFO))
 
 
 def db_connect(db_path: str) -> sqlite3.Connection:
@@ -178,6 +178,87 @@ def plot_skyplot(samples: List[Dict[str, Any]], pass_label: str, output_path: st
     logger.info("Skyplot saved: %s", output_path)
 
 
+# --- Group skyplot -----------------------------------------------------------
+
+def plot_group_skyplot(
+    tracks: Dict[str, List[Dict[str, Any]]],
+    output_path: str,
+    highlight_pass_id: str | None = None,
+    highlight_label: str = "highlighted pass",
+) -> bool:
+    """Draw the trajectories of several passes into one skyplot.
+
+    Each pass is a thin grey line; the parts received with deframer sync are
+    drawn on top in green. The highlighted pass gets a thicker blue line.
+    Same orientation as plot_skyplot. Returns False if nothing could be drawn.
+    """
+    fig = plt.figure(figsize=(10, 10))
+    ax = fig.add_subplot(111, projection="polar")
+
+    drawn = 0
+    # Draw the highlighted pass last so it stays on top.
+    for pass_id in sorted(tracks, key=lambda pid: pid == highlight_pass_id):
+        valid = [
+            s for s in tracks[pass_id]
+            if s.get("azimuth_deg") is not None and s.get("elevation_deg") is not None
+        ]
+        if len(valid) < 2:
+            continue
+        az_deg = np.array([s["azimuth_deg"] for s in valid], dtype=float)
+        el_deg = np.array([s["elevation_deg"] for s in valid], dtype=float)
+        theta = np.deg2rad(az_deg)
+        r = 90.0 - np.clip(el_deg, 0.0, 90.0)
+        is_highlight = pass_id == highlight_pass_id
+
+        for theta_seg, r_seg in _split_at_az_wrap(theta, r, az_deg):
+            if len(theta_seg) < 2:
+                continue
+            if is_highlight:
+                ax.plot(theta_seg, r_seg, "-", color="tab:blue", linewidth=3.0, zorder=3)
+            else:
+                ax.plot(theta_seg, r_seg, "-", color="0.6", linewidth=1.0, zorder=1)
+
+        synced = np.array([s.get("deframer_state") == "SYNCED" for s in valid])
+        if synced.any():
+            ax.plot(theta[synced], r[synced], ".", color="tab:green", markersize=4, zorder=4)
+        ax.plot(theta[0], r[0], "o", color="0.3", markersize=4, zorder=5)
+        drawn += 1
+
+    if drawn == 0:
+        plt.close(fig)
+        logger.warning("No pass with valid az/el samples – group skyplot skipped")
+        return False
+
+    ax.set_theta_zero_location("N")
+    ax.set_theta_direction(-1)
+    ax.set_ylim(0, 90)
+    ax.set_yticks([0, 30, 60, 90])
+    ax.set_yticklabels(["90°", "60°", "30°", "0°"])
+    ax.set_thetagrids(
+        [0, 45, 90, 135, 180, 225, 270, 315],
+        ["N", "NE", "E", "SE", "S", "SW", "W", "NW"],
+    )
+    ax.grid(True, alpha=0.5)
+    ax.set_title(f"Skyplot — {drawn} passes", pad=20, fontsize=14)
+
+    handles = [
+        Line2D([], [], color="0.6", linewidth=1.0, label="Pass trajectory"),
+        Line2D([], [], color="tab:green", marker=".", linestyle="", label="Deframer synced"),
+        Line2D([], [], color="0.3", marker="o", linestyle="", markersize=4, label="Start of pass"),
+    ]
+    if highlight_pass_id in tracks:
+        handles.insert(0, Line2D([], [], color="tab:blue", linewidth=3.0,
+                                 label=f"{highlight_label}: {highlight_pass_id}"))
+    ax.legend(handles=handles, loc="upper right", bbox_to_anchor=(1.35, 1.10), fontsize=9)
+
+    plt.tight_layout()
+    os.makedirs(os.path.dirname(os.path.abspath(output_path)), exist_ok=True)
+    plt.savefig(output_path, dpi=150, bbox_inches="tight")
+    plt.close(fig)
+    logger.info("Group skyplot saved: %s", output_path)
+    return True
+
+
 # --- SNR timeline ------------------------------------------------------------
 
 def plot_snr_timeline(samples: List[Dict[str, Any]], pass_label: str, output_path: str) -> None:
@@ -263,8 +344,15 @@ DATABASE:
   --db-path /path/to/reception.db
                              Path to SQLite database (default: from config or ~/satpi/results/database/reception.db)
 
+GROUP SKYPLOT (several passes in one skyplot, no timelines):
+  --pass-id-list ID          Pass to include; repeat the option for each pass
+  --output FILE.png          Where to write the combined skyplot (required)
+  --highlight-pass-id ID     Draw this pass as a thick blue line
+  --highlight-label TEXT     Legend text for the highlighted pass
+
 EXAMPLES:
   python3 bin/plot_reception.py --pass-id "2026-05-04_13-45-30_METEOR-M2-X"
+  python3 bin/plot_reception.py --pass-id-list ID1 --pass-id-list ID2 --output group.png
   python3 bin/plot_reception.py --date 2026-05-04 --start-time 13:45:30 --satellite "METEOR M2-X"
   python3 bin/plot_reception.py --pass-id "2026-05-04_13-45-30_METEOR-M2-X" --db-path /var/lib/satpi/reception.db
         """,
@@ -279,15 +367,84 @@ EXAMPLES:
                    help="Pass start time (HH:MM:SS, e.g., 13:45:30)")
     p.add_argument("--satellite", metavar="SATELLITE",
                    help="Satellite name (e.g., METEOR M2-X)")
+    p.add_argument("--pass-id-list", metavar="ID", action="append", default=[],
+                   help="Group skyplot: pass to include (repeat for each pass)")
+    p.add_argument("--output", metavar="FILE",
+                   help="Group skyplot: output PNG path (required with --pass-id-list)")
+    p.add_argument("--highlight-pass-id", metavar="ID",
+                   help="Group skyplot: pass to draw highlighted")
+    p.add_argument("--highlight-label", metavar="TEXT", default="highlighted pass",
+                   help="Group skyplot: legend text for the highlighted pass")
     p.add_argument("--db-path", metavar="PATH", help="Path to SQLite database")
     p.add_argument("--config", metavar="FILE",
                    help="Path to config.ini (used to find database and output directory)")
     return p.parse_args()
 
 
+def _load_config(args: argparse.Namespace):
+    if args.config:
+        try:
+            return read_config(args.config)
+        except ConfigError:
+            pass
+    return None
+
+
+def _resolve_db_path(args: argparse.Namespace, config) -> str:
+    db_path = args.db_path
+    if not db_path:
+        if config:
+            db_path = config.get("paths", {}).get("reception_db_file")
+        if not db_path:
+            db_path = os.path.expanduser("~/satpi/results/database/reception.db")
+    return db_path
+
+
+def main_group(args: argparse.Namespace) -> int:
+    """Combined skyplot of the passes given with --pass-id-list."""
+    if not args.output:
+        logger.error("--output is required with --pass-id-list")
+        return 1
+    if args.pass_id or args.date or args.start_time or args.satellite:
+        logger.error("--pass-id-list cannot be combined with a single-pass selector")
+        return 1
+
+    db_path = _resolve_db_path(args, _load_config(args))
+    logger.info("Using database: %s", db_path)
+    try:
+        conn = db_connect(db_path)
+    except FileNotFoundError as e:
+        logger.error(str(e))
+        return 1
+
+    tracks: Dict[str, List[Dict[str, Any]]] = {}
+    for pass_id in dict.fromkeys(args.pass_id_list):
+        samples = load_reception_samples(conn, pass_id)
+        if samples:
+            tracks[pass_id] = samples
+        else:
+            logger.warning("No samples found for pass: %s", pass_id)
+    conn.close()
+
+    if not tracks:
+        logger.error("No samples found for any of the %d passes", len(args.pass_id_list))
+        return 1
+
+    try:
+        ok = plot_group_skyplot(tracks, args.output,
+                                args.highlight_pass_id, args.highlight_label)
+    except Exception as e:
+        logger.exception("Error generating group skyplot: %s", e)
+        return 1
+    return 0 if ok else 1
+
+
 def main() -> int:
     args = parse_args()
     setup_logger()
+
+    if args.pass_id_list:
+        return main_group(args)
 
     if args.pass_id:
         pass_id = args.pass_id
@@ -304,19 +461,8 @@ def main() -> int:
         pass_label = pass_id
         logger.info("Constructed pass_id from arguments: %s", pass_id)
 
-    config = None
-    if args.config:
-        try:
-            config = read_config(args.config)
-        except ConfigError:
-            pass
-
-    db_path = args.db_path
-    if not db_path:
-        if config:
-            db_path = config.get("paths", {}).get("reception_db_file")
-        if not db_path:
-            db_path = os.path.expanduser("~/satpi/results/database/reception.db")
+    config = _load_config(args)
+    db_path = _resolve_db_path(args, config)
     logger.info("Using database: %s", db_path)
 
     try:

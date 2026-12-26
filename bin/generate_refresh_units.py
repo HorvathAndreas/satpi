@@ -21,27 +21,14 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent.parent / "lib"))
 from read_config import read_config, ConfigError
+from log_setup import configure_logger
 
 logger = logging.getLogger("satpi.generate_refresh_units")
 
 
 def setup_logging(log_dir):
     """Setup logging to file and console."""
-    os.makedirs(log_dir, exist_ok=True)
-    log_file = os.path.join(log_dir, "generate_refresh_units.log")
-
-    logger.setLevel(logging.INFO)
-    logger.handlers.clear()
-
-    formatter = logging.Formatter("%(asctime)s [%(levelname)s] %(message)s")
-
-    file_handler = logging.FileHandler(log_file)
-    file_handler.setFormatter(formatter)
-    logger.addHandler(file_handler)
-
-    console_handler = logging.StreamHandler()
-    console_handler.setFormatter(formatter)
-    logger.addHandler(console_handler)
+    configure_logger(logger, log_file=os.path.join(log_dir, "generate_refresh_units.log"))
 
 
 def run(cmd, *, input_text=None):

@@ -30,27 +30,28 @@ Project: Autonomous, config-driven satellite reception pipeline for Raspberry Pi
 from __future__ import annotations
 
 import argparse
+import bisect
 import json
 import logging
 import os
 import subprocess
 import sqlite3
 import sys
-from collections import defaultdict
-from datetime import datetime, timezone, timedelta
+from collections import Counter, OrderedDict, defaultdict
+from datetime import date, datetime, timezone, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 
-import sys
-from pathlib import Path
 sys.path.insert(0, str(Path(__file__).parent.parent / "lib"))
 from read_config import read_config, ConfigError
+from log_setup import configure_logger
+from satpi_util import EPHEMERIS_FILE, resolve_config_path, skyfield_loader
 
 logger = logging.getLogger("satpi.analyze_noise")
 
 NOISE_DB_NAME    = "noise_floor.db"
-RECEPTION_DB_NAME = "reception.db"
 REPORT_JSON_NAME = "noise_floor_report.json"
 REPORT_PDF_NAME  = "noise_floor_report.pdf"
 
@@ -89,30 +90,17 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
-def get_config_path(cli_value: str | None) -> str:
-    if cli_value:
-        return os.path.abspath(cli_value)
-    return str(SCRIPT_DIR.parent / "config" / "config.ini")
-
-
 # ---------------------------------------------------------------------------
 # Logging
 # ---------------------------------------------------------------------------
 
 def setup_logging(log_dir: str, verbose: bool = False) -> None:
-    os.makedirs(log_dir, exist_ok=True)
-    level = logging.DEBUG if verbose else logging.INFO
-    logger.setLevel(level)
-    logger.handlers.clear()
-    fmt = logging.Formatter("%(asctime)s [%(levelname)s] %(message)s")
-    from logging.handlers import RotatingFileHandler
-    fh = RotatingFileHandler(os.path.join(log_dir, "analyze_noise_floor.log"),
-                             maxBytes=500_000, backupCount=2)
-    fh.setFormatter(fmt)
-    logger.addHandler(fh)
-    ch = logging.StreamHandler()
-    ch.setFormatter(fmt)
-    logger.addHandler(ch)
+    configure_logger(
+        logger,
+        level=logging.DEBUG if verbose else logging.INFO,
+        log_file=os.path.join(log_dir, "analyze_noise_floor.log"),
+        max_bytes=500_000, backup_count=2,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -123,6 +111,17 @@ def open_db(path: str) -> sqlite3.Connection:
     conn = sqlite3.connect(path, timeout=30.0)
     conn.row_factory = sqlite3.Row
     return conn
+
+
+def _add_measurement_filters(where: list, params: list, since: str | None,
+                             host: str | None, prefix: str = "") -> None:
+    """Append the optional since/host conditions on noise_measurements."""
+    if since:
+        where.append(f"{prefix}timestamp_utc >= ?")
+        params.append(since)
+    if host:
+        where.append(f"{prefix}host = ?")
+        params.append(host)
 
 
 def load_noise_at_freq(
@@ -137,12 +136,7 @@ def load_noise_at_freq(
     try:
         where = ["s.frequency_hz BETWEEN ? AND ?"]
         params: list = [target_hz - tolerance_hz, target_hz + tolerance_hz]
-        if since:
-            where.append("m.timestamp_utc >= ?")
-            params.append(since)
-        if host:
-            where.append("m.host = ?")
-            params.append(host)
+        _add_measurement_filters(where, params, since, host, prefix="m.")
         sql = f"""
             SELECT
                 m.id,
@@ -178,12 +172,7 @@ def load_noise_by_freq_and_hour(
     try:
         where = ["1=1"]
         params: list = []
-        if since:
-            where.append("m.timestamp_utc >= ?")
-            params.append(since)
-        if host:
-            where.append("m.host = ?")
-            params.append(host)
+        _add_measurement_filters(where, params, since, host, prefix="m.")
         sql = f"""
             SELECT
                 CAST(SUBSTR(m.timestamp_utc, 12, 2) AS INTEGER) AS hour_utc,
@@ -240,12 +229,26 @@ def load_pass_outcomes(reception_db: str, since: str | None) -> list[dict]:
 # Statistics
 # ---------------------------------------------------------------------------
 
+def parse_utc(ts: str) -> datetime:
+    """Parse an ISO timestamp with trailing 'Z' (raises ValueError if malformed)."""
+    return datetime.fromisoformat(ts.replace("Z", "+00:00"))
+
+
 def hour_of_day_utc(ts: str) -> int:
     """Extract hour from ISO timestamp string."""
     try:
         return int(ts[11:13])
     except (ValueError, IndexError):
         return -1
+
+
+def _power_stats(vals: list[float]) -> dict:
+    return {
+        "count": len(vals),
+        "mean_dbm": round(sum(vals) / len(vals), 2),
+        "min_dbm": round(min(vals), 2),
+        "max_dbm": round(max(vals), 2),
+    }
 
 
 def compute_hourly_stats(rows: list[dict]) -> dict:
@@ -257,41 +260,90 @@ def compute_hourly_stats(rows: list[dict]) -> dict:
             by_hour[h].append(r["avg_power_dbm"])
     stats = {}
     for h, vals in sorted(by_hour.items()):
-        stats[h] = {
-            "hour_utc": h,
-            "count": len(vals),
-            "mean_dbm": round(sum(vals) / len(vals), 2),
-            "min_dbm": round(min(vals), 2),
-            "max_dbm": round(max(vals), 2),
-        }
+        stats[h] = {"hour_utc": h, **_power_stats(vals)}
     return stats
 
 
-def day_night_split(rows: list[dict], day_hours_utc: tuple = (6, 18)) -> dict:
-    """Split measurements into day and night, return stats."""
+def compute_sun_events(noise_rows: list[dict], qth: dict) -> list[tuple[datetime, bool]] | None:
+    """Sunrises and sunsets at the QTH that cover all measurements.
+
+    Returns a time-sorted list of (utc_datetime, is_sunrise), starting one
+    day before the first measurement, or None if the QTH has no coordinates,
+    there are no usable timestamps, or the computation fails.
+    """
+    lat = qth.get("latitude")
+    lon = qth.get("longitude")
+    if lat is None or lon is None:
+        return None
+    stamps = []
+    for r in noise_rows:
+        try:
+            stamps.append(parse_utc(r["timestamp_utc"]))
+        except (ValueError, TypeError, AttributeError):
+            continue
+    if not stamps:
+        return None
+    try:
+        from skyfield.api import wgs84
+        from skyfield import almanac
+        _loader = skyfield_loader()
+        ts = _loader.timescale()
+        eph = _loader(EPHEMERIS_FILE)
+        location = wgs84.latlon(lat, lon, elevation_m=qth.get("altitude_m", 0))
+        t0 = ts.from_datetime(min(stamps) - timedelta(days=1))
+        t1 = ts.from_datetime(max(stamps) + timedelta(days=1))
+        times, events = almanac.find_discrete(t0, t1, almanac.sunrise_sunset(eph, location))
+        return [(t.utc_datetime(), bool(ev)) for t, ev in zip(times, events)]
+    except Exception as e:
+        logger.warning("Could not compute sunrise/sunset for day/night split: %s", e)
+        return None
+
+
+def _is_daytime(ts: str, sun_events: list[tuple[datetime, bool]],
+                event_times: list[datetime]) -> bool | None:
+    """True if the sun is up at *ts*: the last event before it was a sunrise.
+
+    None if the timestamp is malformed or lies before the first event.
+    """
+    try:
+        when = parse_utc(ts)
+    except (ValueError, TypeError, AttributeError):
+        return None
+    idx = bisect.bisect_right(event_times, when) - 1
+    if idx < 0:
+        return None
+    return sun_events[idx][1]
+
+
+def day_night_split(rows: list[dict], day_hours_utc: tuple = (6, 18),
+                    sun_events: list[tuple[datetime, bool]] | None = None) -> dict:
+    """Split measurements into day and night, return stats.
+
+    With *sun_events* (see compute_sun_events) a measurement counts as day
+    when the sun is above the horizon at the QTH at that moment. Without
+    them, or for a timestamp they cannot classify, the fixed UTC hours in
+    *day_hours_utc* decide.
+    """
+    event_times = [t for t, _ in sun_events] if sun_events else []
     day, night = [], []
     for r in rows:
-        h = hour_of_day_utc(r["timestamp_utc"])
-        if day_hours_utc[0] <= h < day_hours_utc[1]:
+        is_day = _is_daytime(r["timestamp_utc"], sun_events, event_times) if sun_events else None
+        if is_day is None:
+            h = hour_of_day_utc(r["timestamp_utc"])
+            is_day = day_hours_utc[0] <= h < day_hours_utc[1]
+        if is_day:
             day.append(r["avg_power_dbm"])
         else:
             night.append(r["avg_power_dbm"])
-    def _stats(vals):
-        if not vals:
-            return None
-        return {
-            "count": len(vals),
-            "mean_dbm": round(sum(vals) / len(vals), 2),
-            "min_dbm": round(min(vals), 2),
-            "max_dbm": round(max(vals), 2),
-        }
-    day_stats = _stats(day)
-    night_stats = _stats(night)
+    day_stats = _power_stats(day) if day else None
+    night_stats = _power_stats(night) if night else None
     delta = None
     if day_stats and night_stats:
         delta = round(day_stats["mean_dbm"] - night_stats["mean_dbm"], 2)
+    fixed_hours = f"{day_hours_utc[0]:02d}:00–{day_hours_utc[1]:02d}:00"
     return {
-        "day_utc_hours": f"{day_hours_utc[0]:02d}:00–{day_hours_utc[1]:02d}:00",
+        "day_definition": "sunrise_sunset" if sun_events else "fixed_utc_hours",
+        "day_utc_hours": "sunrise–sunset at QTH" if sun_events else fixed_hours,
         "day": day_stats,
         "night": night_stats,
         "day_vs_night_delta_dbm": delta,
@@ -345,7 +397,6 @@ def load_waterfall_data(db_path: str, measurement_id: int) -> tuple[list, list, 
     if not rows:
         return [], [], []
 
-    from collections import OrderedDict
     time_map: dict = OrderedDict()
     freq_set: set = set()
     for r in rows:
@@ -375,18 +426,14 @@ def correlate_with_passes(
     results = []
     for p in pass_rows:
         try:
-            pass_dt = datetime.fromisoformat(
-                p["pass_start"].replace("Z", "+00:00")
-            )
+            pass_dt = parse_utc(p["pass_start"])
         except ValueError:
             continue
         best = None
         best_delta = timedelta.max
         for n in noise_rows:
             try:
-                n_dt = datetime.fromisoformat(
-                    n["timestamp_utc"].replace("Z", "+00:00")
-                )
+                n_dt = parse_utc(n["timestamp_utc"])
             except ValueError:
                 continue
             delta = abs(pass_dt - n_dt)
@@ -418,13 +465,12 @@ def compute_sunrise_sunset(date, lat: float, lon: float, alt_m: float):
     Uses skyfield + DE421 ephemeris. date may be a datetime.date or datetime.
     """
     try:
-        from skyfield.api import Loader, wgs84
+        from skyfield.api import wgs84
         from skyfield import almanac
-        _loader = Loader("/tmp/skyfield")
+        _loader = skyfield_loader()
         ts = _loader.timescale()
-        eph = _loader("de421.bsp")
+        eph = _loader(EPHEMERIS_FILE)
         location = wgs84.latlon(lat, lon, elevation_m=alt_m)
-        import datetime as _dt
         d = date.date() if hasattr(date, "date") else date
         t0 = ts.utc(d.year, d.month, d.day, 0, 0, 0)
         t1 = ts.utc(d.year, d.month, d.day, 23, 59, 59)
@@ -441,6 +487,25 @@ def compute_sunrise_sunset(date, lat: float, lon: float, alt_m: float):
     except Exception as e:
         logger.warning("Could not compute sunrise/sunset: %s", e)
         return None, None
+
+
+def sunrise_sunset_for_rows(noise_rows: list[dict], qth: dict):
+    """Sunrise/sunset at the QTH for the date with the most measurements.
+
+    Returns (sunrise_hour_utc, sunset_hour_utc, date_str); all None if the
+    QTH has no coordinates or there are no rows.
+    """
+    lat = qth.get("latitude")
+    lon = qth.get("longitude")
+    alt = qth.get("altitude_m", 0)
+    if lat is None or lon is None or not noise_rows:
+        return None, None, None
+    date_counts = Counter(r["timestamp_utc"][:10] for r in noise_rows)
+    ref_date_str = date_counts.most_common(1)[0][0]
+    sunrise_utc, sunset_utc = compute_sunrise_sunset(
+        date.fromisoformat(ref_date_str), lat, lon, alt
+    )
+    return sunrise_utc, sunset_utc, ref_date_str
 
 
 # ---------------------------------------------------------------------------
@@ -552,7 +617,7 @@ def plot_timeline(noise_rows: list[dict], target_freq_mhz: float,
     ts_list, noise_list = [], []
     for r in noise_rows:
         try:
-            dt = datetime.fromisoformat(r["timestamp_utc"].replace("Z", "+00:00"))
+            dt = parse_utc(r["timestamp_utc"])
             ts_list.append(dt)
             noise_list.append(r["avg_power_dbm"])
         except ValueError:
@@ -636,9 +701,7 @@ def plot_waterfall(
 # PDF
 # ---------------------------------------------------------------------------
 
-def write_pdf(output_path: str, report: dict, plot_paths: list[str],
-              waterfall_paths: list[str] | None = None,
-              plot_paths_48h: list[str] | None = None) -> None:
+def _try_import_reportlab():
     try:
         from reportlab.lib.pagesizes import A4, landscape
         from reportlab.lib.units import mm
@@ -649,90 +712,126 @@ def write_pdf(output_path: str, report: dict, plot_paths: list[str],
         from reportlab.lib import colors
     except ImportError:
         logger.warning("reportlab not available – skipping PDF.")
+        return None
+    return SimpleNamespace(
+        A4=A4, landscape=landscape, mm=mm, getSampleStyleSheet=getSampleStyleSheet,
+        SimpleDocTemplate=SimpleDocTemplate, Paragraph=Paragraph, Spacer=Spacer,
+        RLImage=RLImage, PageBreak=PageBreak, Table=Table, TableStyle=TableStyle,
+        colors=colors,
+    )
+
+
+def _pdf_header(rl, styles, report: dict) -> list:
+    mm = rl.mm
+    return [
+        rl.Paragraph("SATPI Noise Floor Analysis", styles["Title"]),
+        rl.Paragraph(
+            f"Generated: {report['generated_at']} | "
+            f"Target frequency: {report['target_freq_mhz']} MHz | "
+            f"Measurements: {report['total_measurements']}",
+            styles["Normal"]
+        ),
+        rl.Spacer(1, 10*mm),
+    ]
+
+
+def _pdf_day_night_section(rl, styles, dn: dict) -> list:
+    mm = rl.mm
+    rows = [["Period", "Count", "Mean (dBm)", "Min (dBm)", "Max (dBm)"]]
+    if dn.get("day_definition") == "sunrise_sunset":
+        day_label = "Day (sunrise–sunset at QTH)"
+    else:
+        day_label = "Day (06–18 UTC)"
+    for label, key in [(day_label, "day"), ("Night", "night")]:
+        s = dn.get(key)
+        if s:
+            rows.append([label, str(s["count"]), str(s["mean_dbm"]),
+                          str(s["min_dbm"]), str(s["max_dbm"])])
+    if dn.get("day_vs_night_delta_dbm") is not None:
+        rows.append(["Day – Night delta", "", str(dn["day_vs_night_delta_dbm"]) + " dB", "", ""])
+
+    t = rl.Table(rows, colWidths=[60*mm, 20*mm, 35*mm, 35*mm, 35*mm])
+    t.setStyle(rl.TableStyle([
+        ("BACKGROUND", (0,0), (-1,0), rl.colors.HexColor("#D6EAF8")),
+        ("GRID", (0,0), (-1,-1), 0.5, rl.colors.grey),
+        ("FONTSIZE", (0,0), (-1,-1), 9),
+    ]))
+    return [
+        rl.Paragraph("Day / Night Comparison", styles["Heading1"]),
+        rl.Paragraph(dn.get("conclusion", ""), styles["Normal"]),
+        rl.Spacer(1, 5*mm),
+        t,
+        rl.Spacer(1, 8*mm),
+    ]
+
+
+def _pdf_scaled_image(rl, doc, path: str, reserved_height: float):
+    """Image flowable shrunk (never enlarged) to fit the page minus reserved_height."""
+    img = rl.RLImage(path)
+    avail_w = doc.width
+    avail_h = doc.height - reserved_height
+    scale = min(avail_w / img.drawWidth, avail_h / img.drawHeight, 1.0)
+    img.drawWidth  *= scale
+    img.drawHeight *= scale
+    return img
+
+
+def _pdf_plot_pages(rl, doc, plot_paths: list[str]) -> list:
+    """One page per existing plot image."""
+    flowables = []
+    for p in plot_paths:
+        if p and os.path.exists(p):
+            flowables.append(rl.PageBreak())
+            flowables.append(_pdf_scaled_image(rl, doc, p, 20*rl.mm))
+    return flowables
+
+
+def _pdf_waterfall_appendix(rl, doc, styles, waterfall_paths: list[str]) -> list:
+    mm = rl.mm
+    flowables = [
+        rl.PageBreak(),
+        rl.Paragraph("Appendix: Per-measurement waterfalls", styles["Heading1"]),
+        rl.Spacer(1, 4*mm),
+    ]
+    for wp in waterfall_paths:
+        if wp and os.path.exists(wp):
+            flowables.append(rl.Paragraph(os.path.basename(wp).replace(".png", ""), styles["Normal"]))
+            flowables.append(rl.Spacer(1, 2*mm))
+            flowables.append(_pdf_scaled_image(rl, doc, wp, 30*mm))
+            flowables.append(rl.Spacer(1, 6*mm))
+    return flowables
+
+
+def write_pdf(output_path: str, report: dict, plot_paths: list[str],
+              waterfall_paths: list[str] | None = None,
+              plot_paths_48h: list[str] | None = None) -> None:
+    rl = _try_import_reportlab()
+    if rl is None:
         return
+    mm = rl.mm
 
     tmp = output_path + ".tmp"
-    doc = SimpleDocTemplate(tmp, pagesize=landscape(A4),
-                            leftMargin=15*mm, rightMargin=15*mm,
-                            topMargin=15*mm, bottomMargin=15*mm)
-    styles = getSampleStyleSheet()
-    story = []
+    doc = rl.SimpleDocTemplate(tmp, pagesize=rl.landscape(rl.A4),
+                               leftMargin=15*mm, rightMargin=15*mm,
+                               topMargin=15*mm, bottomMargin=15*mm)
+    styles = rl.getSampleStyleSheet()
 
-    story.append(Paragraph("SATPI Noise Floor Analysis", styles["Title"]))
-    story.append(Paragraph(
-        f"Generated: {report['generated_at']} | "
-        f"Target frequency: {report['target_freq_mhz']} MHz | "
-        f"Measurements: {report['total_measurements']}",
-        styles["Normal"]
-    ))
-    story.append(Spacer(1, 10*mm))
+    story = _pdf_header(rl, styles, report)
 
     dn = report.get("day_night_comparison", {})
     if dn:
-        story.append(Paragraph("Day / Night Comparison", styles["Heading1"]))
-        story.append(Paragraph(dn.get("conclusion", ""), styles["Normal"]))
-        story.append(Spacer(1, 5*mm))
+        story += _pdf_day_night_section(rl, styles, dn)
 
-        rows = [["Period", "Count", "Mean (dBm)", "Min (dBm)", "Max (dBm)"]]
-        for label, key in [("Day (06–18 UTC)", "day"), ("Night", "night")]:
-            s = dn.get(key)
-            if s:
-                rows.append([label, str(s["count"]), str(s["mean_dbm"]),
-                              str(s["min_dbm"]), str(s["max_dbm"])])
-        if dn.get("day_vs_night_delta_dbm") is not None:
-            rows.append(["Day – Night delta", "", str(dn["day_vs_night_delta_dbm"]) + " dB", "", ""])
-
-        t = Table(rows, colWidths=[60*mm, 20*mm, 35*mm, 35*mm, 35*mm])
-        t.setStyle(TableStyle([
-            ("BACKGROUND", (0,0), (-1,0), colors.HexColor("#D6EAF8")),
-            ("GRID", (0,0), (-1,-1), 0.5, colors.grey),
-            ("FONTSIZE", (0,0), (-1,-1), 9),
-        ]))
-        story.append(t)
-        story.append(Spacer(1, 8*mm))
-
-    for p in plot_paths:
-        if p and os.path.exists(p):
-            story.append(PageBreak())
-            img = RLImage(p)
-            avail_w = doc.width
-            avail_h = doc.height - 20*mm
-            scale = min(avail_w / img.drawWidth, avail_h / img.drawHeight, 1.0)
-            img.drawWidth  *= scale
-            img.drawHeight *= scale
-            story.append(img)
+    story += _pdf_plot_pages(rl, doc, plot_paths)
 
     if plot_paths_48h:
-        story.append(PageBreak())
-        story.append(Paragraph("Last 48 Hours – Overview", styles["Heading1"]))
-        story.append(Spacer(1, 4*mm))
-        for p in plot_paths_48h:
-            if p and os.path.exists(p):
-                story.append(PageBreak())
-                img = RLImage(p)
-                avail_w = doc.width
-                avail_h = doc.height - 20*mm
-                scale = min(avail_w / img.drawWidth, avail_h / img.drawHeight, 1.0)
-                img.drawWidth  *= scale
-                img.drawHeight *= scale
-                story.append(img)
+        story.append(rl.PageBreak())
+        story.append(rl.Paragraph("Last 48 Hours – Overview", styles["Heading1"]))
+        story.append(rl.Spacer(1, 4*mm))
+        story += _pdf_plot_pages(rl, doc, plot_paths_48h)
 
     if waterfall_paths:
-        story.append(PageBreak())
-        story.append(Paragraph("Appendix: Per-measurement waterfalls", styles["Heading1"]))
-        story.append(Spacer(1, 4*mm))
-        for wp in waterfall_paths:
-            if wp and os.path.exists(wp):
-                story.append(Paragraph(os.path.basename(wp).replace(".png", ""), styles["Normal"]))
-                story.append(Spacer(1, 2*mm))
-                img = RLImage(wp)
-                avail_w = doc.width
-                avail_h = doc.height - 30*mm
-                scale = min(avail_w / img.drawWidth, avail_h / img.drawHeight, 1.0)
-                img.drawWidth  *= scale
-                img.drawHeight *= scale
-                story.append(img)
-                story.append(Spacer(1, 6*mm))
+        story += _pdf_waterfall_appendix(rl, doc, styles, waterfall_paths)
 
     doc.build(story)
     os.replace(tmp, output_path)
@@ -750,12 +849,7 @@ def _load_all_measurements(db_path: str, since: str | None, host: str | None) ->
     try:
         where = ["1=1"]
         params: list = []
-        if since:
-            where.append("timestamp_utc >= ?")
-            params.append(since)
-        if host:
-            where.append("host = ?")
-            params.append(host)
+        _add_measurement_filters(where, params, since, host)
         rows = conn.execute(
             f"SELECT id, timestamp_utc, host, label FROM noise_measurements "
             f"WHERE {' AND '.join(where)} ORDER BY timestamp_utc",
@@ -831,16 +925,8 @@ def upload_results(output_dir: str, config: dict, log_dir: str) -> tuple[bool, s
     return True, link
 
 
-def main() -> int:
-    args = parse_args()
-    config_path = get_config_path(args.config)
-
-    try:
-        config = read_config(config_path)
-    except ConfigError as e:
-        print(f"[analyze_noise_floor] CONFIG ERROR: {e}", file=sys.stderr)
-        return 2
-
+def resolve_paths(config: dict, output_dir_arg: str | None) -> tuple[str, str, str, str]:
+    """Return (log_dir, noise_db, reception_db, output_dir) from config and CLI."""
     paths = config.get("paths", {})
     base_dir = paths.get("base_dir", str(SCRIPT_DIR.parent))
     log_dir  = os.path.join(base_dir, paths.get("log_dir", "logs"))
@@ -850,7 +936,130 @@ def main() -> int:
     noise_db     = os.path.join(db_dir, NOISE_DB_NAME)
     reception_db = os.path.join(base_dir,
                                 paths.get("reception_db_file", "results/database/reception.db"))
-    output_dir   = args.output_dir or os.path.join(base_dir, "results", "reports")
+    output_dir   = output_dir_arg or os.path.join(base_dir, "results", "reports")
+    return log_dir, noise_db, reception_db, output_dir
+
+
+def build_report(target_freq_mhz: float, noise_rows: list[dict],
+                 pass_rows: list[dict], qth: dict | None = None) -> dict:
+    hourly_stats   = compute_hourly_stats(noise_rows)
+    sun_events     = compute_sun_events(noise_rows, qth or {})
+    if sun_events is None:
+        logger.warning("Day/night split falls back to fixed 06–18 UTC.")
+    day_night      = day_night_split(noise_rows, sun_events=sun_events)
+    pass_corr      = correlate_with_passes(noise_rows, pass_rows)
+
+    return {
+        "generated_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "target_freq_mhz": target_freq_mhz,
+        "total_measurements": len(noise_rows),
+        "total_passes_correlated": len(pass_corr),
+        "day_night_comparison": day_night,
+        "hourly_stats": hourly_stats,
+        "pass_correlation": pass_corr,
+    }
+
+
+def write_json_report(report: dict, output_dir: str) -> None:
+    json_path = os.path.join(output_dir, REPORT_JSON_NAME)
+    with open(json_path, "w", encoding="utf-8") as f:
+        json.dump(report, f, indent=2)
+    logger.info("JSON report: %s", json_path)
+
+
+def plot_main_window(noise_rows: list[dict], hourly_stats: dict, freq_hour_data: dict,
+                     target_freq_mhz: float, qth: dict, output_dir: str,
+                     plt, mdates) -> list[str]:
+    """Hourly profile, heatmap and timeline for the main time window."""
+    # Compute sunrise / sunset from QTH in config for the most common measurement date
+    sunrise_utc, sunset_utc, ref_date_str = sunrise_sunset_for_rows(noise_rows, qth)
+    if sunrise_utc is not None:
+        logger.info("Sunrise: %.2fh UTC, Sunset: %.2fh UTC (QTH, %s)",
+                    sunrise_utc, sunset_utc, ref_date_str)
+
+    p1 = plot_hourly_profile(
+        hourly_stats, target_freq_mhz,
+        os.path.join(output_dir, "noise_hourly_profile.png"), plt,
+        sunrise_utc=sunrise_utc, sunset_utc=sunset_utc,
+    )
+    p2 = plot_heatmap(
+        freq_hour_data,
+        os.path.join(output_dir, "noise_heatmap.png"), plt
+    )
+    p3 = plot_timeline(
+        noise_rows, target_freq_mhz,
+        os.path.join(output_dir, "noise_timeline.png"), plt, mdates
+    )
+    return [p for p in [p1, p2, p3] if p]
+
+
+def plot_waterfalls(noise_db: str, since: str | None, host: str | None,
+                    output_dir: str, plt) -> list[str]:
+    """Generate per-measurement waterfall plots."""
+    waterfall_paths: list[str] = []
+    measurements = _load_all_measurements(noise_db, since, host)
+    wfall_dir = os.path.join(output_dir, "waterfalls")
+    os.makedirs(wfall_dir, exist_ok=True)
+    for m in measurements:
+        wpath = os.path.join(
+            wfall_dir,
+            f"waterfall_{m['id']:04d}_{m['timestamp_utc'][:16].replace(':', '-')}.png"
+        )
+        result = plot_waterfall(
+            m["id"], m["timestamp_utc"], m["host"], m.get("label"),
+            noise_db, wpath, plt
+        )
+        if result:
+            waterfall_paths.append(result)
+    logger.info("Generated %d waterfall plots.", len(waterfall_paths))
+    return waterfall_paths
+
+
+def plot_48h_overview(noise_rows_48h: list[dict], main_window_count: int,
+                      target_freq_mhz: float, qth: dict, output_dir: str,
+                      plt, mdates) -> list[str]:
+    """48h overview plots (hourly profile + timeline only, no waterfalls)."""
+    if len(noise_rows_48h) <= main_window_count:
+        logger.info("48h window contains same data as main window — skipping 48h section.")
+        return []
+
+    logger.info("Generating 48h overview plots (%d measurements)...", len(noise_rows_48h))
+    hourly_stats_48h = compute_hourly_stats(noise_rows_48h)
+    # Sunrise/sunset for 48h: use most common date in the 48h window
+    sunrise_48h, sunset_48h, _ = sunrise_sunset_for_rows(noise_rows_48h, qth)
+    p48_hourly = plot_hourly_profile(
+        hourly_stats_48h, target_freq_mhz,
+        os.path.join(output_dir, "noise_hourly_profile_48h.png"), plt,
+        sunrise_utc=sunrise_48h, sunset_utc=sunset_48h,
+    )
+    p48_timeline = plot_timeline(
+        noise_rows_48h, target_freq_mhz,
+        os.path.join(output_dir, "noise_timeline_48h.png"), plt, mdates,
+    )
+    return [p for p in [p48_hourly, p48_timeline] if p]
+
+
+def upload_and_log(output_dir: str, config: dict, log_dir: str) -> None:
+    upload_ok, share_link = upload_results(output_dir, config, log_dir)
+    if upload_ok:
+        logger.info("Results uploaded to cloud storage.")
+        if share_link:
+            logger.info("Share link: %s", share_link)
+    else:
+        logger.warning("Upload skipped or failed — results remain local at %s", output_dir)
+
+
+def main() -> int:
+    args = parse_args()
+    config_path = resolve_config_path(args.config)
+
+    try:
+        config = read_config(config_path)
+    except ConfigError as e:
+        print(f"[analyze_noise_floor] CONFIG ERROR: {e}", file=sys.stderr)
+        return 2
+
+    log_dir, noise_db, reception_db, output_dir = resolve_paths(config, args.output_dir)
     os.makedirs(output_dir, exist_ok=True)
 
     setup_logging(log_dir, verbose=args.verbose)
@@ -885,135 +1094,41 @@ def main() -> int:
     pass_rows      = load_pass_outcomes(reception_db, args.since)
     logger.info("Loaded %d pass records from reception.db", len(pass_rows))
 
-    hourly_stats   = compute_hourly_stats(noise_rows)
-    day_night      = day_night_split(noise_rows)
-    pass_corr      = correlate_with_passes(noise_rows, pass_rows)
+    qth = config.get("qth", {})
+    report = build_report(args.freq, noise_rows, pass_rows, qth)
+    write_json_report(report, output_dir)
 
-    report = {
-        "generated_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "target_freq_mhz": args.freq,
-        "total_measurements": len(noise_rows),
-        "total_passes_correlated": len(pass_corr),
-        "day_night_comparison": day_night,
-        "hourly_stats": hourly_stats,
-        "pass_correlation": pass_corr,
-    }
-
-    json_path = os.path.join(output_dir, REPORT_JSON_NAME)
-    with open(json_path, "w", encoding="utf-8") as f:
-        json.dump(report, f, indent=2)
-    logger.info("JSON report: %s", json_path)
-
-    if day_night.get("conclusion"):
-        logger.info("CONCLUSION: %s", day_night["conclusion"])
+    if report["day_night_comparison"].get("conclusion"):
+        logger.info("CONCLUSION: %s", report["day_night_comparison"]["conclusion"])
 
     if args.json_only:
         return 0
 
     plt, mdates = _try_import_matplotlib()
     plot_paths: list[str] = []
+    waterfall_paths: list[str] = []
+    plot_paths_48h: list[str] = []
 
     if plt:
-        # Compute sunrise / sunset from QTH in config for the most common measurement date
-        sunrise_utc = sunset_utc = None
-        qth = config.get("qth", {})
-        lat = qth.get("latitude")
-        lon = qth.get("longitude")
-        alt = qth.get("altitude_m", 0)
-        if lat is not None and lon is not None and noise_rows:
-            # Pick the date with the most measurements
-            from collections import Counter
-            date_counts = Counter(
-                r["timestamp_utc"][:10] for r in noise_rows
-            )
-            most_common_date_str = date_counts.most_common(1)[0][0]
-            import datetime as _dt
-            ref_date = _dt.date.fromisoformat(most_common_date_str)
-            sunrise_utc, sunset_utc = compute_sunrise_sunset(ref_date, lat, lon, alt)
-            if sunrise_utc is not None:
-                logger.info("Sunrise: %.2fh UTC, Sunset: %.2fh UTC (QTH, %s)",
-                            sunrise_utc, sunset_utc, most_common_date_str)
-
-        p1 = plot_hourly_profile(
-            hourly_stats, args.freq,
-            os.path.join(output_dir, "noise_hourly_profile.png"), plt,
-            sunrise_utc=sunrise_utc, sunset_utc=sunset_utc,
+        plot_paths = plot_main_window(
+            noise_rows, report["hourly_stats"], freq_hour_data,
+            args.freq, qth, output_dir, plt, mdates,
         )
-        p2 = plot_heatmap(
-            freq_hour_data,
-            os.path.join(output_dir, "noise_heatmap.png"), plt
-        )
-        p3 = plot_timeline(
-            noise_rows, args.freq,
-            os.path.join(output_dir, "noise_timeline.png"), plt, mdates
-        )
-        plot_paths = [p for p in [p1, p2, p3] if p]
-
-    # Generate per-measurement waterfall plots
-    waterfall_paths: list[str] = []
-    if plt and not args.json_only:
-        measurements = _load_all_measurements(noise_db, args.since, args.host)
-        wfall_dir = os.path.join(output_dir, "waterfalls")
-        os.makedirs(wfall_dir, exist_ok=True)
-        for m in measurements:
-            wpath = os.path.join(
-                wfall_dir,
-                f"waterfall_{m['id']:04d}_{m['timestamp_utc'][:16].replace(':', '-')}.png"
+        waterfall_paths = plot_waterfalls(noise_db, args.since, args.host, output_dir, plt)
+        if not args.no_48h:
+            noise_rows_48h = load_noise_at_freq(noise_db, target_hz, tolerance_hz,
+                                                cutoff_48h, args.host)
+            plot_paths_48h = plot_48h_overview(
+                noise_rows_48h, len(noise_rows),
+                args.freq, qth, output_dir, plt, mdates,
             )
-            result = plot_waterfall(
-                m["id"], m["timestamp_utc"], m["host"], m.get("label"),
-                noise_db, wpath, plt
-            )
-            if result:
-                waterfall_paths.append(result)
-        logger.info("Generated %d waterfall plots.", len(waterfall_paths))
-
-    # 48h overview plots (hourly profile + timeline only, no waterfalls)
-    plot_paths_48h: list[str] = []
-    if plt and not args.json_only and not args.no_48h:
-        noise_rows_48h = load_noise_at_freq(noise_db, target_hz, tolerance_hz, cutoff_48h, args.host)
-        if len(noise_rows_48h) > len(noise_rows):
-            logger.info("Generating 48h overview plots (%d measurements)...", len(noise_rows_48h))
-            hourly_stats_48h = compute_hourly_stats(noise_rows_48h)
-            # Sunrise/sunset for 48h: use most common date in the 48h window
-            sunrise_48h = sunset_48h = None
-            if lat is not None and lon is not None:
-                from collections import Counter as _Counter
-                date_counts_48h = _Counter(r["timestamp_utc"][:10] for r in noise_rows_48h)
-                ref_date_48h_str = date_counts_48h.most_common(1)[0][0]
-                import datetime as _dt
-                ref_date_48h = _dt.date.fromisoformat(ref_date_48h_str)
-                sunrise_48h, sunset_48h = compute_sunrise_sunset(ref_date_48h, lat, lon, alt)
-            p48_hourly = plot_hourly_profile(
-                hourly_stats_48h, args.freq,
-                os.path.join(output_dir, "noise_hourly_profile_48h.png"), plt,
-                sunrise_utc=sunrise_48h, sunset_utc=sunset_48h,
-            )
-            p48_timeline = plot_timeline(
-                noise_rows_48h, args.freq,
-                os.path.join(output_dir, "noise_timeline_48h.png"), plt, mdates,
-            )
-            plot_paths_48h = [p for p in [p48_hourly, p48_timeline] if p]
-        else:
-            logger.info("48h window contains same data as main window — skipping 48h section.")
 
     if not args.no_pdf:
         pdf_path = os.path.join(output_dir, REPORT_PDF_NAME)
         write_pdf(pdf_path, report, plot_paths, waterfall_paths,
                   plot_paths_48h=plot_paths_48h or None)
 
-    # Upload results
-    paths_cfg = config.get("paths", {})
-    base_dir  = paths_cfg.get("base_dir", str(SCRIPT_DIR.parent))
-    log_dir   = os.path.join(base_dir, paths_cfg.get("log_dir", "logs"))
-
-    upload_ok, share_link = upload_results(output_dir, config, log_dir)
-    if upload_ok:
-        logger.info("Results uploaded to cloud storage.")
-        if share_link:
-            logger.info("Share link: %s", share_link)
-    elif not args.json_only:
-        logger.warning("Upload skipped or failed — results remain local at %s", output_dir)
+    upload_and_log(output_dir, config, log_dir)
 
     logger.info("Analysis complete.")
     return 0

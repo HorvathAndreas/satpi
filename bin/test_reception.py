@@ -24,10 +24,10 @@ import os
 import subprocess
 import sys
 from pathlib import Path
-from typing import Any, Dict, Optional
 
 sys.path.insert(0, str(Path(__file__).parent.parent / "lib"))
 from read_config import read_config, ConfigError
+from log_setup import configure_logger
 from parse_frequency import parse_frequency
 
 
@@ -36,14 +36,7 @@ logger = logging.getLogger("satpi.test_reception")
 
 def setup_logger(verbose: bool = False) -> None:
     """Setup logging."""
-    level = logging.DEBUG if verbose else logging.INFO
-    logger.setLevel(level)
-    logger.handlers.clear()
-
-    fmt = logging.Formatter("%(asctime)s [%(levelname)s] %(message)s")
-    ch = logging.StreamHandler()
-    ch.setFormatter(fmt)
-    logger.addHandler(ch)
+    configure_logger(logger, level=logging.DEBUG if verbose else logging.INFO)
 
 
 def parse_args() -> argparse.Namespace:

@@ -52,12 +52,12 @@ import subprocess
 import sys
 import time
 from datetime import datetime, timezone, timedelta, date as date_type
-from logging.handlers import RotatingFileHandler
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).parent.parent / "lib"))
 
-from parse_frequency import parse_frequency
 from read_config import read_config, ConfigError
+from log_setup import configure_logger
+from satpi_util import EPHEMERIS_FILE, resolve_config_path, skyfield_loader
 from sdr_lock import acquire_sdr_lock, release_sdr_lock, sdr_lock
 
 try:
@@ -100,18 +100,12 @@ def _install_signal_handlers() -> None:
 # ---------------------------------------------------------------------------
 
 def setup_logging(log_dir: str, verbose: bool = False) -> None:
-    os.makedirs(log_dir, exist_ok=True)
-    log_file = os.path.join(log_dir, "measure_noise_floor.log")
-    level = logging.DEBUG if verbose else logging.INFO
-    logger.setLevel(level)
-    logger.handlers.clear()
-    fmt = logging.Formatter("%(asctime)s [%(levelname)s] %(message)s")
-    fh = RotatingFileHandler(log_file, maxBytes=LOG_MAX_BYTES, backupCount=LOG_BACKUP_COUNT)
-    fh.setFormatter(fmt)
-    logger.addHandler(fh)
-    ch = logging.StreamHandler()
-    ch.setFormatter(fmt)
-    logger.addHandler(ch)
+    configure_logger(
+        logger,
+        level=logging.DEBUG if verbose else logging.INFO,
+        log_file=os.path.join(log_dir, "measure_noise_floor.log"),
+        max_bytes=LOG_MAX_BYTES, backup_count=LOG_BACKUP_COUNT,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -233,12 +227,6 @@ Label templates (used with --label):
                       help="Remove the satpi-noise-floor systemd timer and service")
 
     return parser.parse_args()
-
-
-def get_config_path(cli_value: str | None) -> str:
-    if cli_value:
-        return os.path.abspath(cli_value)
-    return str(SCRIPT_DIR.parent / "config" / "config.ini")
 
 
 # ---------------------------------------------------------------------------
@@ -728,12 +716,12 @@ def compute_anchor_datetime(
 ) -> datetime | None:
     """Return the local datetime of a solar event on the given date, or None on error."""
     try:
-        from skyfield.api import Loader, wgs84
+        from skyfield.api import wgs84
         from skyfield import almanac
 
-        _loader = Loader("/tmp/skyfield")
+        _loader = skyfield_loader()
         ts  = _loader.timescale()
-        eph = _loader("de421.bsp")
+        eph = _loader(EPHEMERIS_FILE)
         tz  = ZoneInfo(timezone_str)
 
         # Search window: midnight-to-midnight in local time
@@ -1083,7 +1071,7 @@ def _run_measurement_locked(
 
 def main() -> int:
     args = parse_args()
-    config_path = get_config_path(args.config)
+    config_path = resolve_config_path(args.config)
 
     try:
         config = read_config(config_path)

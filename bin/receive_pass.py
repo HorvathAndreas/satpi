@@ -25,13 +25,13 @@ import os
 import subprocess
 import sys
 import threading
-from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Dict, Iterator, List, Optional
+from typing import Any, Dict, List, Optional
 
 sys.path.insert(0, str(Path(__file__).parent.parent / "lib"))
 from read_config import read_config, ConfigError
+from log_setup import configure_logger, pass_log_file
 from pass_sampler import PassSampler
 from sdr_lock import acquire_sdr_lock, release_sdr_lock
 
@@ -44,30 +44,7 @@ SDR_LOCK_TIMEOUT = 90
 
 def setup_logger() -> None:
     """Setup logging to stderr."""
-    logger.setLevel(logging.INFO)
-    logger.handlers.clear()
-
-    fmt = logging.Formatter("%(asctime)s [%(levelname)s] %(message)s")
-    ch = logging.StreamHandler()
-    ch.setFormatter(fmt)
-    logger.addHandler(ch)
-
-
-@contextmanager
-def _pass_log_file(pass_dir: str) -> Iterator[str]:
-    """Attach a per-pass FileHandler that writes to <pass_dir>/receive_pass.log
-    for the duration of the with-block. Co-locates the Python log with the
-    captured data so each pass directory becomes self-contained forensics."""
-    log_path = os.path.join(pass_dir, "receive_pass.log")
-    fmt = logging.Formatter("%(asctime)s [%(levelname)s] %(message)s")
-    fh = logging.FileHandler(log_path)
-    fh.setFormatter(fmt)
-    logger.addHandler(fh)
-    try:
-        yield log_path
-    finally:
-        logger.removeHandler(fh)
-        fh.close()
+    configure_logger(logger)
 
 
 def find_pass_in_json(
@@ -240,7 +217,7 @@ def receive_satellite_pass(
     bias_t = hardware.get("bias_t", True)
 
     # From here on out, mirror all log output into the pass directory.
-    with _pass_log_file(pass_dir):
+    with pass_log_file(logger, pass_dir, "receive_pass.log"):
         attempt_started = datetime.now(timezone.utc)
         logger.info("=== Reception attempt for %s (%s) ===", satellite, pass_id)
         logger.info("Output directory: %s", pass_dir)
