@@ -253,6 +253,13 @@ def _finish_iq_tee(
         "IQ recording finished: %.2f GB, %d samples, first chunk %s",
         meta["size_bytes"] / 1e9, meta["samples"], meta["first_chunk_utc"],
     )
+    missing = meta.get("samples_missing_estimate") or 0
+    if meta["bytes_not_written_to_file"] or missing > 0.05 * meta["sample_rate"]:
+        logger.warning(
+            "IQ recording is incomplete: %d bytes not written, ~%d samples (%.2f s) "
+            "never arrived from the dongle",
+            meta["bytes_not_written_to_file"], missing, missing / meta["sample_rate"],
+        )
     if meta["bytes_not_forwarded_to_satdump"]:
         logger.warning(
             "%d bytes were recorded but not forwarded to SatDump (SatDump too slow)",

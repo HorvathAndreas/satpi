@@ -13,9 +13,11 @@ Tuning (frequency, sample rate, gain) is done by rtl_sdr; the control
 commands SatDump sends over the socket are read and discarded, so SatDump
 cannot retune the dongle behind the recording's back.
 
-The file is the primary consumer: it is written straight from the reader
-loop. The socket is fed through a bounded queue, so a slow or absent SatDump
-costs SatDump samples but never the recording.
+The reader loop does nothing but drain rtl_sdr's pipe: file and socket are
+each fed through their own queue and thread. A stalled disk (page-cache
+writeback on the SD card can block write() for most of a second) or a slow
+SatDump therefore never backs up into rtl_sdr, which would silently drop
+samples. The file queue may buffer up to FILE_QUEUE_MAX_CHUNKS in RAM.
 
 Output format: interleaved unsigned 8-bit I/Q ("cu8"), exactly as delivered
 by the RTL2832 — 2 bytes per sample.
@@ -44,6 +46,7 @@ RTL_SDR_BLOCK_BYTES = 16 * 16384      # rtl_sdr default output block
 READ_CHUNK_BYTES = 1 << 18
 PIPE_BUFFER_BYTES = 1 << 20
 QUEUE_MAX_CHUNKS = 256                # ~14 s of 2.4 MS/s before SatDump loses data
+FILE_QUEUE_MAX_CHUNKS = 2048          # up to ~512 MB RAM (~110 s) while the disk stalls
 BYTES_PER_SAMPLE = 2
 F_SETPIPE_SZ = getattr(fcntl, "F_SETPIPE_SZ", 1031)
 
@@ -71,7 +74,10 @@ class IqTee:
         self.first_chunk_utc: Optional[datetime] = None
         self.last_chunk_utc: Optional[datetime] = None
         self.bytes_written = 0
+        self.bytes_read = 0
         self.bytes_dropped_for_client = 0
+        self.bytes_dropped_for_file = 0
+        self.max_file_queue_chunks = 0
         self.write_error: Optional[str] = None
 
         self._proc: Optional[subprocess.Popen] = None
@@ -81,6 +87,7 @@ class IqTee:
         self._client_ready = threading.Event()
         self._stop = threading.Event()
         self._queue: "queue.Queue[Optional[bytes]]" = queue.Queue(maxsize=QUEUE_MAX_CHUNKS)
+        self._file_queue: "queue.Queue[Optional[bytes]]" = queue.Queue(maxsize=FILE_QUEUE_MAX_CHUNKS)
         self._threads: list[threading.Thread] = []
 
     # -- lifecycle -----------------------------------------------------------
@@ -124,19 +131,19 @@ class IqTee:
         except OSError:
             pass
 
-        for target in (self._read_loop, self._serve_loop):
+        for target in (self._read_loop, self._write_loop, self._serve_loop):
             t = threading.Thread(target=target, daemon=True)
             t.start()
             self._threads.append(t)
 
         deadline = time.monotonic() + startup_wait
         while time.monotonic() < deadline:
-            if self.bytes_written > 0:
+            if self.bytes_read > 0:
                 return True
             if self._proc.poll() is not None:
                 break
             time.sleep(0.05)
-        if self.bytes_written > 0:
+        if self.bytes_read > 0:
             return True
         logger.error(
             "rtl_sdr delivered no samples within %.0fs (rc=%s)",
@@ -169,7 +176,7 @@ class IqTee:
                 except OSError:
                     pass
         for t in self._threads:
-            t.join(timeout=5)
+            t.join(timeout=30)
         self._threads = []
         if self._log_fh is not None:
             self._log_fh.close()
@@ -197,8 +204,20 @@ class IqTee:
             "last_chunk_utc": iso(self.last_chunk_utc),
             "block_bytes": RTL_SDR_BLOCK_BYTES,
             "bytes_not_forwarded_to_satdump": self.bytes_dropped_for_client,
+            "bytes_not_written_to_file": self.bytes_dropped_for_file,
+            "max_file_queue_mb": round(self.max_file_queue_chunks * READ_CHUNK_BYTES / 1e6, 1),
+            # Samples that never left the dongle/USB stack: compare what
+            # arrived with what the wall clock says should have arrived.
+            "samples_missing_estimate": self._missing_estimate(),
             "write_error": self.write_error,
         }
+
+    def _missing_estimate(self) -> Optional[int]:
+        if self.first_chunk_utc is None or self.last_chunk_utc is None:
+            return None
+        elapsed = (self.last_chunk_utc - self.first_chunk_utc).total_seconds()
+        expected = elapsed * self.sample_rate + RTL_SDR_BLOCK_BYTES // BYTES_PER_SAMPLE
+        return int(round(expected - self.bytes_read / BYTES_PER_SAMPLE))
 
     # -- threads -------------------------------------------------------------
 
@@ -206,37 +225,58 @@ class IqTee:
         assert self._proc is not None and self._proc.stdout is not None
         fd = self._proc.stdout.fileno()
         try:
-            with open(self.iq_path, "wb", buffering=0) as out:
-                while True:
-                    chunk = os.read(fd, READ_CHUNK_BYTES)
-                    if not chunk:
-                        break
-                    now = datetime.now(timezone.utc)
-                    if self.first_chunk_utc is None:
-                        self.first_chunk_utc = now
-                    self.last_chunk_utc = now
+            while True:
+                chunk = os.read(fd, READ_CHUNK_BYTES)
+                if not chunk:
+                    break
+                now = datetime.now(timezone.utc)
+                if self.first_chunk_utc is None:
+                    self.first_chunk_utc = now
+                self.last_chunk_utc = now
+                self.bytes_read += len(chunk)
 
-                    if self.write_error is None:
-                        try:
-                            out.write(chunk)
-                            self.bytes_written += len(chunk)
-                        except OSError as e:
-                            # Disk full etc.: keep feeding SatDump regardless.
-                            self.write_error = str(e)
-                            logger.error("IQ file write failed, recording stops: %s", e)
+                try:
+                    self._file_queue.put_nowait(chunk)
+                except queue.Full:
+                    self.bytes_dropped_for_file += len(chunk)
 
-                    if self._client_ready.is_set():
-                        try:
-                            self._queue.put_nowait(chunk)
-                        except queue.Full:
-                            self.bytes_dropped_for_client += len(chunk)
+                if self._client_ready.is_set():
+                    try:
+                        self._queue.put_nowait(chunk)
+                    except queue.Full:
+                        self.bytes_dropped_for_client += len(chunk)
         except OSError as e:
-            self.write_error = self.write_error or str(e)
             logger.error("IQ tee reader failed: %s", e)
         finally:
+            self._file_queue.put(None)     # writer drains everything first
             try:
                 self._queue.put_nowait(None)
             except queue.Full:
+                pass
+
+    def _write_loop(self) -> None:
+        try:
+            with open(self.iq_path, "wb", buffering=0) as out:
+                while True:
+                    self.max_file_queue_chunks = max(
+                        self.max_file_queue_chunks, self._file_queue.qsize()
+                    )
+                    chunk = self._file_queue.get()
+                    if chunk is None:
+                        break
+                    if self.write_error is not None:
+                        continue           # keep draining so the reader never blocks
+                    try:
+                        out.write(chunk)
+                        self.bytes_written += len(chunk)
+                    except OSError as e:
+                        # Disk full etc.: SatDump keeps being fed regardless.
+                        self.write_error = str(e)
+                        logger.error("IQ file write failed, recording stops: %s", e)
+        except OSError as e:
+            self.write_error = self.write_error or str(e)
+            logger.error("IQ tee writer failed: %s", e)
+            while self._file_queue.get() is not None:
                 pass
 
     def _serve_loop(self) -> None:
