@@ -165,7 +165,7 @@ Library with small helpers shared by several bin scripts: locating config.ini, U
 
 bin/update_tle.py
 
-Downloads current TLE data from the configured source (Celestrak GP JSON, Celestrak classic TXT, or N2YO JSON) and filters it so that only the satellites used by this installation remain in the local TLE file. Also mirrors the filtered TLE into SatDump's own config directory so SatDump does not fetch TLEs itself.
+Downloads current TLE data from the configured source (Celestrak GP JSON or Celestrak classic TXT) and filters it so that only the satellites used by this installation remain in the local TLE file. Also mirrors the filtered TLE into SatDump's own config directory so SatDump does not fetch TLEs itself.
 
 bin/predict_passes.py
 

@@ -121,9 +121,7 @@ Save and exit nano with `Ctrl+O`, `Enter`, `Ctrl+X`.
 ### TLE data source
 
 satpi downloads orbital data (TLE) once a day to predict satellite passes.
-Two sources are supported — choose the one that works for your network.
-
-**Option A: Celestrak** (no account needed)
+The data comes from Celestrak; no account is needed.
 
 Celestrak is phasing out the classic TLE text format in favour of their GP JSON format.
 satpi supports GP JSON natively and reconstructs TLE lines from the orbital elements.
@@ -140,25 +138,11 @@ If you see JSON output, set this in `config/config.ini`:
 [network]
 tle_url    = https://celestrak.org/NORAD/elements/gp.php?GROUP=weather&FORMAT=json
 tle_format = GP_JSON
-api_key    =
 ```
 
 If the command times out, your IP is blocked by Celestrak.
 You can request unblocking by e-mail: **TS.Kelso@celestrak.org**
 (mention that it is a residential satellite reception system, not a scraper).
-Use Option B in the meantime.
-
-**Option B: N2YO** (free account required)
-
-Register at [n2yo.com](https://www.n2yo.com/login/register.php) and copy your API key.
-Then set this in `config/config.ini`:
-
-```ini
-[network]
-tle_url    = https://api.n2yo.com/rest/v1/satellite/tle/
-tle_format = JSON
-api_key    = YOUR-N2YO-API-KEY
-```
 
 ---
 

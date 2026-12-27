@@ -45,7 +45,7 @@ KNOWN_KEYS: Dict[str, Set[str]] = {
         "pass_update_frequency", "pass_update_time", "pass_update_weekday",
         "pre_start_seconds", "post_stop_seconds", "pass_max_prediction_hours",
     },
-    "network": {"tle_url", "tle_timeout_seconds", "api_key", "tle_format"},
+    "network": {"tle_url", "tle_timeout_seconds", "tle_format"},
     "decode": {"enabled", "min_cadu_size_bytes", "success_dir_relpath"},
     "database": {"enabled"},
     "plots": {"enabled"},
@@ -362,7 +362,7 @@ def _parse_satellite(
     min_elevation = s.getint("min_elevation_deg", fallback=0)
     norad_id = s.getint("norad_id", fallback=0)
     if norad_id == 0:
-        errors.append(f"satellite '{name}': norad_id is missing or 0 (required for N2YO/GP_JSON TLE sources)")
+        errors.append(f"satellite '{name}': norad_id is missing or 0 (required for GP_JSON TLE sources)")
 
     return {
         "name": name,
@@ -446,23 +446,16 @@ def _parse_scheduling(p: configparser.ConfigParser, errors: List[str]) -> Dict[s
 def _parse_network(p: configparser.ConfigParser, errors: List[str]) -> Dict[str, Any]:
     url = p.get("network", "tle_url").strip()
     timeout = p.getint("network", "tle_timeout_seconds", fallback=30)
-    api_key = p.get("network", "api_key", fallback="").strip()
-
-    # Fall back to environment variable if not in config
-    if not api_key:
-        api_key = os.environ.get("SATPI_N2YO_API_KEY") or ""
-
     tle_format = p.get("network", "tle_format", fallback="TXT").upper()
-    if tle_format not in ("TXT", "JSON", "GP_JSON"):
+    if tle_format not in ("TXT", "GP_JSON"):
         errors.append(
-            f"[network] tle_format must be 'TXT', 'GP_JSON' (Celestrak) or 'JSON' (N2YO), got '{tle_format}'"
+            f"[network] tle_format must be 'TXT' or 'GP_JSON', got '{tle_format}'"
         )
         tle_format = "TXT"
 
     return {
         "tle_url": url,
         "tle_timeout": timeout,
-        "api_key": api_key,
         "tle_format": tle_format,
     }
 

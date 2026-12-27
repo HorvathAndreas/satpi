@@ -98,45 +98,6 @@ def check_url(url: str, timeout: Tuple[int, int] = (CONNECT_TIMEOUT, READ_TIMEOU
 
 
 
-def download_tle_n2yo_multi(api_key: str, target: str, satellites: List[dict]) -> None:
-    """Download TLEs from N2YO API for multiple satellites and combine them."""
-    all_tle_lines = []
-
-    for sat in satellites:
-        if not sat.get("norad_id"):
-            logger.warning(f"Satellite '{sat['name']}' missing norad_id, skipping")
-            continue
-
-        norad_id = sat["norad_id"]
-        url = f"https://api.n2yo.com/rest/v1/satellite/tle/{norad_id}/?apiKey={api_key}"
-
-        try:
-            logger.info(f"Fetching TLE for {sat['name']} (NORAD {norad_id})")
-            with _build_session() as s, s.get(url, timeout=(CONNECT_TIMEOUT, READ_TIMEOUT)) as r:
-                r.raise_for_status()
-                data = r.json()
-                if "tle" not in data:
-                    logger.warning(f"No TLE field for {sat['name']}")
-                    continue
-
-                tle_data = data["tle"]
-                all_tle_lines.append(sat["name"])
-                for line in tle_data.strip().split(chr(10)):
-                    all_tle_lines.append(line)
-        except (requests.RequestException, json.JSONDecodeError, KeyError) as e:
-            logger.warning(f"Failed to fetch TLE for {sat['name']}: {e}")
-            continue
-
-    if not all_tle_lines:
-        raise RuntimeError("No TLEs successfully downloaded from N2YO")
-
-    with open(target, "w") as f:
-        f.write("\n".join(all_tle_lines) + "\n")
-
-    if os.path.getsize(target) == 0:
-        raise RuntimeError("TLE file is empty")
-
-
 # ---------------------------------------------------------------------------
 # Celestrak GP JSON → classic TLE helpers
 # ---------------------------------------------------------------------------
@@ -333,30 +294,17 @@ def download_tle_celestrak_gp_json(
     logger.info("Celestrak GP JSON: wrote %d satellite(s) to %s", len(matched_lines), target)
 
 
-def download_tle(url: str, target: str, tle_format: str = "TXT") -> None:
-    """Download TLE data and save to target. Handles JSON and TXT formats."""
+def download_tle(url: str, target: str) -> None:
+    """Download classic 3-line TLE text and save it to target."""
     try:
         with _build_session() as s, s.get(url, timeout=(CONNECT_TIMEOUT, READ_TIMEOUT), stream=True) as r:
             r.raise_for_status()
-
-            if tle_format == "JSON":
-                # Parse JSON response and extract TLE field
-                data = r.json()
-                if "tle" not in data:
-                    raise RuntimeError("JSON response missing 'tle' field")
-                tle_data = data["tle"]
-                with open(target, "w") as f:
-                    f.write(tle_data)
-            else:
-                # Stream TXT format directly
-                with open(target, "wb") as f:
-                    for chunk in r.iter_content(chunk_size=64 * 1024):
-                        if chunk:
-                            f.write(chunk)
+            with open(target, "wb") as f:
+                for chunk in r.iter_content(chunk_size=64 * 1024):
+                    if chunk:
+                        f.write(chunk)
     except requests.RequestException as e:
         raise RuntimeError(f"TLE download failed: {e}") from e
-    except (json.JSONDecodeError, KeyError) as e:
-        raise RuntimeError(f"TLE JSON parsing failed: {e}") from e
 
     if not os.path.exists(target) or os.path.getsize(target) == 0:
         raise RuntimeError("TLE download failed: empty file")
@@ -541,19 +489,17 @@ def parse_args():
         epilog="""
 CONFIG.INI REQUIREMENTS:
   [network]
-    - tle_url: URL of the TLE source (e.g., Celestrak or N2YO API endpoint)
-    - tle_format: Format of TLE data ('TXT', 'JSON', or 'GP_JSON', default: 'TXT')
+    - tle_url: URL of the TLE source (e.g., Celestrak)
+    - tle_format: Format of TLE data ('TXT' or 'GP_JSON', default: 'TXT')
                 TXT     = classic 3-line TLE (Celestrak, most sources)
-                JSON    = N2YO per-satellite JSON API
                 GP_JSON = Celestrak GP JSON array (requires FORMAT=json in URL)
-    - api_key: (Optional) API key for N2YO service
 
   [paths]
     - tle_file: Output path for filtered TLE data (e.g., results/tle/weather.tle)
     - log_dir: Directory for log files
 
   [satellites]
-    - List of satellites with 'enabled' flag and 'norad_id' (for N2YO format)
+    - List of satellites with 'enabled' flag and 'norad_id' (for GP_JSON format)
 
 OUTPUT FILES:
   - Primary TLE: {tle_file} (from config.ini)
@@ -586,15 +532,9 @@ def main() -> int:
     # ... rest of function (unchanged)
 
     tle_url = config["network"]["tle_url"]
-    api_key = config["network"].get("api_key", "")
     tle_format = config["network"].get("tle_format", "TXT").upper()
     tle_file = config["paths"]["tle_file"]
     satellites = [s for s in config["satellites"] if s["enabled"]]
-
-    # Append api_key to N2YO URL if available
-    if api_key and "n2yo.com" in tle_url:
-        separator = "&" if "?" in tle_url else "?"
-        tle_url = f"{tle_url}{separator}apiKey={api_key}"
 
     if not satellites:
         logger.error("No enabled satellites in config – nothing to do.")
@@ -613,13 +553,10 @@ def main() -> int:
             if tle_format == "GP_JSON":
                 # Celestrak GP JSON array — TLE lines are reconstructed from orbital elements
                 download_tle_celestrak_gp_json(tle_url, tmp_file, satellites)
-            elif tle_format == "JSON" and api_key:
-                # N2YO per-satellite JSON API
-                download_tle_n2yo_multi(api_key, tmp_file, satellites)
             else:
                 # Classic 3-line TLE text (Celestrak FORMAT=tle, or any other TXT source)
                 logger.info("Downloading from %s", tle_url)
-                download_tle(tle_url, tmp_file, tle_format)
+                download_tle(tle_url, tmp_file)
         except RuntimeError:
             # Network/download failure — probe connectivity and try fallback.
             _fallback_after_failure(tle_file)
