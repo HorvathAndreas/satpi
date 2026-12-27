@@ -31,8 +31,8 @@ Usage examples:
     python3 measure_noise_floor.py --anchor sunset --every 1 day --count 7 \
         --duration 3600 --label "sunset_{date}_{n}"
 
-    # Stop conflicting pass timers automatically (requires sudo)
-    python3 measure_noise_floor.py --stop-timers --sudo-password YOUR_PW
+    # Stop conflicting pass timers automatically
+    python3 measure_noise_floor.py --stop-timers
 
 Author: Andreas Horvath
 Project: Autonomous, config-driven satellite reception pipeline for Raspberry Pi
@@ -59,6 +59,7 @@ from read_config import read_config, ConfigError
 from log_setup import configure_logger
 from satpi_util import EPHEMERIS_FILE, resolve_config_path, skyfield_loader
 from sdr_lock import acquire_sdr_lock, release_sdr_lock, sdr_lock
+import user_units
 
 try:
     from zoneinfo import ZoneInfo
@@ -213,7 +214,7 @@ Label templates (used with --label):
     ctrl.add_argument("--stop-timers", action="store_true",
                       help="Stop conflicting satpi pass timers before measuring")
     ctrl.add_argument("--sudo-password", default=None,
-                      help="Sudo password for stopping system timers")
+                      help="Sudo password for --install-timer / --remove-timer")
     ctrl.add_argument("--dry-run", action="store_true",
                       help="Show what would happen without actually measuring")
     ctrl.add_argument("--verbose", action="store_true",
@@ -336,7 +337,7 @@ def get_conflicting_timers(within_seconds: int = 300) -> list[str]:
     """Return satpi pass timer names that fire within the next N seconds."""
     try:
         result = subprocess.run(
-            ["systemctl", "list-timers", "--all", "--no-pager"],
+            user_units.user_systemctl_cmd("list-timers", "--all", "--no-pager"),
             capture_output=True, text=True, timeout=10
         )
     except Exception as e:
@@ -367,7 +368,7 @@ def find_conflict_free_minute(duration_seconds: int) -> int | None:
     """Scan all scheduled satpi-pass timers and find a conflict-free minute (0-59)."""
     try:
         result = subprocess.run(
-            ["systemctl", "list-timers", "satpi-pass-*", "--all", "--no-pager"],
+            user_units.user_systemctl_cmd("list-timers", "satpi-pass-*", "--all", "--no-pager"),
             capture_output=True, text=True, timeout=10
         )
     except Exception as e:
@@ -395,13 +396,13 @@ def find_conflict_free_minute(duration_seconds: int) -> int | None:
     return None
 
 
-def stop_timer(timer_name: str, sudo_password: str | None) -> bool:
-    cmd_stop    = ["sudo", "-S", "systemctl", "stop",    timer_name]
-    cmd_disable = ["sudo", "-S", "systemctl", "disable", timer_name]
-    pw_input = (sudo_password + "\n").encode() if sudo_password else None
+def stop_timer(timer_name: str) -> bool:
+    """Stop and disable one pass timer. Pass timers are user units: no sudo."""
+    cmd_stop    = user_units.user_systemctl_cmd("stop",    timer_name)
+    cmd_disable = user_units.user_systemctl_cmd("disable", timer_name)
     try:
-        r1 = subprocess.run(cmd_stop,    input=pw_input, capture_output=True, timeout=10)
-        subprocess.run(cmd_disable, input=pw_input, capture_output=True, timeout=10)
+        r1 = subprocess.run(cmd_stop,    capture_output=True, timeout=10)
+        subprocess.run(cmd_disable, capture_output=True, timeout=10)
         if r1.returncode == 0:
             logger.info("Stopped timer: %s", timer_name)
             return True
@@ -985,7 +986,7 @@ def _run_measurement_locked(
         if args.stop_timers:
             logger.warning("Conflicting pass timers (--stop-timers active): %s", conflicting)
             for t in conflicting:
-                if stop_timer(t, args.sudo_password):
+                if stop_timer(t):
                     stopped_timers.append(t)
         else:
             logger.error("=" * 60)

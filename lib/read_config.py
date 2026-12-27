@@ -503,6 +503,8 @@ def _parse_notify(p: configparser.ConfigParser) -> Dict[str, Any]:
 
 
 def _parse_systemd(p: configparser.ConfigParser) -> Dict[str, Any]:
+    # No longer used: the units are systemd user units and run as the account
+    # that installs them. Still accepted so existing config files stay valid.
     user = p.get("systemd", "service_user", fallback=None)
     if user is not None:
         user = user.strip() or None

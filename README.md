@@ -48,7 +48,7 @@ python3 bin/generate_refresh_units.py
 
 Check active timers:
 
-systemctl list-timers --all | grep satpi
+systemctl --user list-timers --all | grep satpi
 
 Requirements
 
@@ -135,7 +135,11 @@ satpi/
 └── README.md
 
 Per-pass systemd units are generated into results/generated_units/ and linked into
-/etc/systemd/system/ by schedule_passes.py — they are not stored under systemd/.
+~/.config/systemd/user/ by schedule_passes.py — they are not stored under systemd/.
+
+The pass and refresh timers are systemd user units: they run as the account that
+owns the satpi directory and are managed with systemctl --user, without sudo.
+Lingering (loginctl enable-linger) keeps them running without a login session.
 
 File overview
 
@@ -231,7 +235,7 @@ Diagnostic tool that runs a short live SatDump capture with parameters (frequenc
 
 bin/generate_refresh_units.py
 
-Creates and enables the refresh service and timer that periodically run the higher-level planning chain (update_tle.py → predict_passes.py → schedule_passes.py). Also installs a passwordless sudoers rule so the pipeline can manage its own systemd units.
+Creates and enables the refresh service and timer that periodically run the higher-level planning chain (update_tle.py → predict_passes.py → schedule_passes.py). Both are systemd user units, so the pipeline manages them without root. On a station that still has the system-wide units of an older version, this script removes those first (the only step that asks for sudo) and recreates the pass timers as user units.
 
 config/config.example.ini
 
@@ -259,7 +263,7 @@ Systemd timer that periodically triggers satpi-refresh.service.
 
 results/generated_units/
 
-Contains the generated per-pass systemd service and timer files, created by schedule_passes.py and linked into /etc/systemd/system/.
+Contains the generated per-pass systemd service and timer files, created by schedule_passes.py and linked into ~/.config/systemd/user/.
 
 Configuration
 
@@ -302,8 +306,6 @@ Before running satpi, at minimum you should review and adapt these settings in c
 	•	enabled
 	•	mail_to
 	•	mail_subject_prefix
-	•	[systemd]
-	•	service_user
 	•	[reception_setup]
 	•	antenna, SDR, feedline, host, and power-supply description fields should match your real setup
 
@@ -395,7 +397,7 @@ The refresh timer runs the planning chain:
 
 Check the result:
 
-systemctl list-timers --all | grep satpi
+systemctl --user list-timers --all | grep satpi
 
 Typical usage
 

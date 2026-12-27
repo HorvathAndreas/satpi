@@ -180,7 +180,7 @@ python3 bin/generate_refresh_units.py
 ## 10. Verify scheduled timers
 
 ```bash
-systemctl list-timers --all | grep satpi
+systemctl --user list-timers --all | grep satpi
 ```
 
 You should see one timer per upcoming pass.

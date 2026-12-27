@@ -33,7 +33,6 @@ press_enter() {
 # ---------- single-shot sudo: ask once, keep the timestamp alive ----------
 
 SUDO_KEEPALIVE_PID=""
-SUDOERS_TEMP=""
 
 sudo_keepalive_start() {
     sudo -v
@@ -49,9 +48,6 @@ cleanup() {
     if [[ -n "$SUDO_KEEPALIVE_PID" ]]; then
         kill "$SUDO_KEEPALIVE_PID" 2>/dev/null || true
     fi
-    if [[ -n "$SUDOERS_TEMP" && -f "$SUDOERS_TEMP" ]]; then
-        rm -f "$SUDOERS_TEMP"
-    fi
 }
 trap cleanup EXIT
 
@@ -64,7 +60,7 @@ This script prepares a Raspberry Pi for satpi.
 
 Phases (grouped for fewer interruptions):
   1. APT      — system upgrade + all required packages in one batch
-  2. SYSTEM   — locale, sudoers, udev/modprobe rules, boot config, journald
+  2. SYSTEM   — locale, lingering, udev/modprobe rules, boot config, journald
   3. SERVICES — install/enable all systemd units in a single daemon-reload
                 (CPU governor, WiFi power-save off, fake-hwclock,
                  disable headless-unneeded services)
@@ -114,7 +110,7 @@ press_enter
 # PHASE 2 — SYSTEM CONFIG FILES
 # ============================================================
 
-section "PHASE 2 — SYSTEM CONFIG (locale, sudoers, udev, modprobe, boot, journald)"
+section "PHASE 2 — SYSTEM CONFIG (locale, lingering, udev, modprobe, boot, journald)"
 
 # ---- locale ----
 info "Configuring locale en_GB.UTF-8"
@@ -129,23 +125,11 @@ EOF
 
 sudo sed -i 's/^AcceptEnv LANG LC_/#AcceptEnv LANG LC_/g' /etc/ssh/sshd_config || true
 
-# ---- sudoers: passwordless systemctl ----
-info "Adding passwordless systemctl sudoers rule for ${USER}"
-SUDOERS_TEMP="$(mktemp)"
-cat > "$SUDOERS_TEMP" <<EOF
-# satpi: Allow passwordless systemctl for satellite pass scheduling
-${USER} ALL=(root) NOPASSWD: /bin/systemctl
-EOF
-
-if sudo visudo -c -f "$SUDOERS_TEMP" >/dev/null 2>&1; then
-    sudo install -o root -g root -m 0440 "$SUDOERS_TEMP" /etc/sudoers.d/satpi-systemctl
-    info "sudoers rule installed: ${USER} ALL=(root) NOPASSWD: /bin/systemctl"
-else
-    warn "sudoers validation failed. Add manually with visudo:"
-    warn "  ${USER} ALL=(root) NOPASSWD: /bin/systemctl"
-fi
-rm -f "$SUDOERS_TEMP"
-SUDOERS_TEMP=""
+# ---- lingering: keep the user's systemd instance running without a login ----
+# satpi's timers are systemd user units; without lingering they would stop
+# as soon as the last session of ${USER} ends.
+info "Enabling lingering for ${USER}"
+sudo loginctl enable-linger "$USER"
 
 # ---- modprobe: block DVB-T drivers ----
 info "Blacklisting DVB-T drivers (dvb_usb_rtl28xxu / rtl2830 / rtl2832)"

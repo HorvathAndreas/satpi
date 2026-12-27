@@ -5,10 +5,11 @@ Keeps the per-pass systemd units in sync with the predicted passes.
 
 Reads the predicted pass data, works out which passes should still be
 received and reconciles the installed units with that list: one service and
-one timer per pass, written to generated_units_dir and linked into
-/etc/systemd/system. Units that are already correct are left untouched, new
-or changed ones are written and (re)started, obsolete ones are removed. Units
-of a pass that is currently being received are never touched.
+one timer per pass, written to generated_units_dir and linked into the
+user's own systemd instance (systemctl --user), so no root is needed. Units
+that are already correct are left untouched, new or changed ones are written
+and (re)started, obsolete ones are removed. Units of a pass that is currently
+being received are never touched.
 
 Each service is invoked as:
     ExecStart=<python> <receiver_script> --pass-id <pass_id>
@@ -37,6 +38,7 @@ sys.path.insert(0, str(Path(__file__).parent.parent / "lib"))
 from read_config import read_config, ConfigError
 from log_setup import configure_logger
 from satpi_util import isoformat_utc
+import user_units
 
 # --- Constants ---------------------------------------------------------------
 
@@ -45,7 +47,7 @@ LOG_BACKUP_COUNT = 5
 SYSTEMCTL_TIMEOUT = 30  # seconds
 RECENT_PASS_GRACE_SECONDS = 60  # keep passes that just started within this window
 
-SYSTEMD_UNIT_DIR = "/etc/systemd/system"
+SYSTEMD_UNIT_DIR = user_units.user_unit_dir()
 UNIT_PREFIX = "satpi-pass-"
 UNIT_EXTENSIONS = ("service", "timer")
 
@@ -83,27 +85,26 @@ def run(cmd: Sequence[str], *, check: bool = True, timeout: int = SYSTEMCTL_TIME
     return result
 
 
-def sudo_systemctl(*args: str, check: bool = False) -> subprocess.CompletedProcess:
-    return run(["sudo", "systemctl", *args], check=check)
+def user_systemctl(*args: str, check: bool = False) -> subprocess.CompletedProcess:
+    return run(user_units.user_systemctl_cmd(*args), check=check)
 
 
-def ensure_sudo_nopasswd() -> None:
-    """Fail fast if sudo would prompt for a password for systemctl."""
-    r = subprocess.run(
-        ["sudo", "-n", "/bin/systemctl", "--version"],
-        capture_output=True, text=True, timeout=5
-    )
-    if r.returncode != 0:
+def ensure_no_legacy_units() -> None:
+    """Refuse to schedule while an older installation's system-wide units are
+    still there: every pass would get two timers fighting over the SDR."""
+    legacy = user_units.legacy_system_units()
+    if legacy:
         raise RuntimeError(
-            "Passwordless sudo is required for systemctl operations. "
-            "Configure a sudoers rule for this user (e.g. "
-            "'<user> ALL=(root) NOPASSWD: /bin/systemctl') and try again."
+            f"{len(legacy)} satpi unit(s) of an older installation are still in "
+            f"{user_units.LEGACY_SYSTEM_UNIT_DIR} (e.g. {legacy[0]}). "
+            "Run 'python3 bin/generate_refresh_units.py' once to move satpi to "
+            "systemd user units."
         )
 
 
 def systemctl_is_active(unit: str) -> bool:
     r = subprocess.run(
-        ["systemctl", "is-active", "--quiet", unit],
+        user_units.user_systemctl_cmd("is-active", "--quiet", unit),
         capture_output=True, text=True, timeout=10,
     )
     return r.returncode == 0
@@ -287,20 +288,17 @@ def _service_content(
     receiver_script: str,
     python_bin: str,
     base_dir: str,
-    service_user: Optional[str],
 ) -> str:
-    user_line = f"User={service_user}\n" if service_user else ""
+    # A user unit: it runs as the account that owns the systemd instance, so
+    # there is no User= line.
     # ExecStart is a systemd-parsed command, not a shell command. Keeping the
     # arguments minimal and data-free avoids any quoting issues.
     return (
         "[Unit]\n"
         f"Description=SATPI pass receiver for {p.label}\n"
-        "After=network-online.target\n"
-        "Wants=network-online.target\n"
         "\n"
         "[Service]\n"
         "Type=oneshot\n"
-        f"{user_line}"
         f"WorkingDirectory={base_dir}\n"
         f"ExecStart={python_bin} {receiver_script} --pass-id {p.pass_id}\n"
     )
@@ -329,7 +327,6 @@ def build_desired_units(
     receiver_script: str,
     python_bin: str,
     base_dir: str,
-    service_user: Optional[str],
 ) -> dict[str, UnitContent]:
     """Map unit base name -> desired service/timer content."""
     desired: dict[str, UnitContent] = {}
@@ -338,7 +335,7 @@ def build_desired_units(
             logger.warning("Pass missing pass-id, skipping: %s", p.satellite)
             continue
         desired[p.unit_base] = UnitContent(
-            service=_service_content(p, receiver_script, python_bin, base_dir, service_user),
+            service=_service_content(p, receiver_script, python_bin, base_dir),
             timer=_timer_content(p),
         )
     return desired
@@ -450,21 +447,21 @@ def install_units(
     for base in to_install:
         for ext in UNIT_EXTENSIONS:
             path = os.path.join(generated_units_dir, f"{base}.{ext}")
-            if sudo_systemctl("link", "--force", path).returncode != 0:
+            if user_systemctl("link", "--force", path).returncode != 0:
                 logger.warning("Failed to link %s", path)
     if to_install:
-        sudo_systemctl("daemon-reload", check=True)
+        user_systemctl("daemon-reload", check=True)
 
     for base in plan.new:
-        sudo_systemctl("enable", "--now", f"{base}.timer")
+        user_systemctl("enable", "--now", f"{base}.timer")
     for base in plan.changed:
-        sudo_systemctl("enable", f"{base}.timer")
+        user_systemctl("enable", f"{base}.timer")
         # restart so a changed OnCalendar/AccuracySec takes effect
-        sudo_systemctl("restart", f"{base}.timer")
+        user_systemctl("restart", f"{base}.timer")
     for base in plan.unchanged:
         if not systemctl_is_active(f"{base}.timer"):
             logger.info("Restarting inactive timer: %s.timer", base)
-            sudo_systemctl("start", f"{base}.timer")
+            user_systemctl("start", f"{base}.timer")
 
 
 def remove_unit_pair(base: str, generated_units_dir: str) -> bool:
@@ -481,9 +478,9 @@ def remove_unit_pair(base: str, generated_units_dir: str) -> bool:
     linked = [u for u in (timer, service)
               if os.path.lexists(os.path.join(SYSTEMD_UNIT_DIR, u))]
     if linked:
-        sudo_systemctl("stop", *linked)
-        sudo_systemctl("reset-failed", *linked)
-        sudo_systemctl("disable", *linked)
+        user_systemctl("stop", *linked)
+        user_systemctl("reset-failed", *linked)
+        user_systemctl("disable", *linked)
 
     for name in (timer, service):
         try:
@@ -549,9 +546,6 @@ CONFIG.INI REQUIREMENTS:
     - pre_start: Seconds before pass start to begin reception (warmup time)
     - post_stop: Seconds after pass end to stop reception
 
-  [systemd]
-    - service_user: Optional user account for running receiver service
-
   [satellites]
     - pass_direction: Direction filter for each satellite (default: "all")
       Valid values: north, northeast, east, southeast, south, southwest, west,
@@ -559,7 +553,7 @@ CONFIG.INI REQUIREMENTS:
 
 OUTPUT FILES:
   - Unit files: {generated_units_dir}/satpi-pass-*.service and *.timer,
-    linked into /etc/systemd/system/
+    linked into ~/.config/systemd/user/
   - Log file: {log_dir}/schedule_passes.log
 
 BEHAVIOR:
@@ -573,7 +567,7 @@ BEHAVIOR:
       obsolete units are stopped, disabled and deleted
   - Never touches the units of a pass that is currently being received
   - Deletes leftover satpi-pass-*.pass.json files from older versions
-  - Requires passwordless sudo for systemctl commands
+  - Uses systemd user units (systemctl --user); needs lingering, no sudo
 
 PROTOCOL:
   Each receiver service is invoked as:
@@ -602,7 +596,6 @@ def main() -> int:
         generated_units_dir = paths["generated_units_dir"]
         python_bin = paths["python_bin"]
         receiver_script = str(base_dir / "bin" / "receive_orchestrator.py")
-        service_user = config["systemd"].get("service_user") or None
         pre_start = int(config["scheduling"]["pre_start"])
         post_stop = int(config["scheduling"]["post_stop"])
     except (KeyError, ValueError, ConfigError) as e:
@@ -614,7 +607,8 @@ def main() -> int:
         return 1
 
     try:
-        ensure_sudo_nopasswd()
+        user_units.check_user_manager()
+        ensure_no_legacy_units()
     except RuntimeError as e:
         logger.error("%s", e)
         return 1
@@ -638,7 +632,7 @@ def main() -> int:
 
     warn_on_overlaps(future)
 
-    desired = build_desired_units(future, receiver_script, python_bin, str(base_dir), service_user)
+    desired = build_desired_units(future, receiver_script, python_bin, str(base_dir))
     try:
         reconcile_units(desired, generated_units_dir)
     except (RuntimeError, subprocess.TimeoutExpired) as e:

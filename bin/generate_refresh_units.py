@@ -7,12 +7,16 @@ TLE data, predicts future passes and regenerates all per-pass systemd units.
 Its job is not to receive a pass directly, but to keep the full planning chain
 running automatically over time without manual intervention.
 
-Also sets up passwordless sudo rules for systemctl operations.
+The units are systemd user units (systemctl --user), so the pipeline needs
+no root to manage them. On a station that still has the system-wide units of
+an older version, this script removes those first; that is the one step that
+asks for sudo.
 
 Author: Andreas Horvath
 Project: Autonomous, Config-driven satellite reception pipeline for Raspberry Pi
 """
 
+import getpass
 import logging
 import os
 import subprocess
@@ -22,6 +26,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).parent.parent / "lib"))
 from read_config import read_config, ConfigError
 from log_setup import configure_logger
+import user_units
 
 logger = logging.getLogger("satpi.generate_refresh_units")
 
@@ -31,10 +36,10 @@ def setup_logging(log_dir):
     configure_logger(logger, log_file=os.path.join(log_dir, "generate_refresh_units.log"))
 
 
-def run(cmd, *, input_text=None):
+def run(cmd, *, check=True):
     """Run command with logging."""
     logger.info("Running: %s", " ".join(cmd))
-    result = subprocess.run(cmd, capture_output=True, text=True, input=input_text)
+    result = subprocess.run(cmd, capture_output=True, text=True)
 
     if result.stdout.strip():
         logger.debug("stdout: %s", result.stdout.strip())
@@ -43,7 +48,7 @@ def run(cmd, *, input_text=None):
             "stderr: %s", result.stderr.strip()
         )
 
-    if result.returncode != 0:
+    if result.returncode != 0 and check:
         raise RuntimeError(f"Command failed ({result.returncode}): {' '.join(cmd)}")
 
     return result
@@ -64,42 +69,55 @@ def write_file(path, content):
                 pass
 
 
-def setup_sudoers(service_user):
-    """Create sudoers rule for passwordless systemctl access.
+def remove_legacy_system_units():
+    """Remove the pass/refresh units an older installation linked into
+    /etc/systemd/system. Needs sudo once; afterwards satpi needs no root."""
+    legacy = user_units.legacy_system_units()
+    if not legacy:
+        return
 
-    Creates /etc/sudoers.d/satpi-systemctl with a rule allowing the service
-    user to run systemctl without a password.
-    """
-    sudoers_path = "/etc/sudoers.d/satpi-systemctl"
-    sudoers_content = (
-        "# satpi: Allow passwordless systemctl for satellite pass scheduling\n"
-        f"{service_user} ALL=(root) NOPASSWD: /bin/systemctl\n"
+    services = [u for u in legacy if u.endswith(".service")]
+    for unit in services:
+        active = subprocess.run(["systemctl", "is-active", "--quiet", unit]).returncode == 0
+        if active:
+            raise RuntimeError(
+                f"{unit} is running right now. Wait until it has finished and run "
+                "this script again."
+            )
+
+    logger.info("Removing %d system-wide unit(s) of the old installation", len(legacy))
+    timers = [u for u in legacy if u.endswith(".timer")]
+    # Stop the timers first, so nothing fires while the units go away. Stopping
+    # may complain about units systemd has not loaded; only the removal of the
+    # links (disable) has to succeed, and that is verified below.
+    if timers:
+        run(["sudo", "systemctl", "stop", *timers], check=False)
+    run(["sudo", "systemctl", "disable", *timers, *services], check=False)
+    run(["sudo", "systemctl", "daemon-reload"])
+    run(["sudo", "systemctl", "reset-failed", "satpi-pass-*", "satpi-refresh.*"], check=False)
+
+    left = user_units.legacy_system_units()
+    if left:
+        raise RuntimeError(
+            f"Could not remove {len(left)} old unit(s) from "
+            f"{user_units.LEGACY_SYSTEM_UNIT_DIR}, e.g. {left[0]}"
+        )
+
+    logger.info(
+        "Old units removed. The sudoers rule is no longer needed, delete it with: "
+        "sudo rm /etc/sudoers.d/satpi-systemctl"
     )
 
-    logger.info("Setting up sudoers rule for user: %s", service_user)
 
-    # First, validate syntax
-    result = subprocess.run(
-        ["sudo", "visudo", "-c", "-f", "-"],
-        input=sudoers_content,
-        capture_output=True,
-        text=True,
-    )
-    if result.returncode != 0:
-        raise RuntimeError(f"sudoers syntax error: {result.stderr}")
-
-    logger.debug("sudoers syntax valid")
-
-    # Write the file using sudo tee (safe way to write to /etc)
-    run(
-        ["sudo", "tee", sudoers_path],
-        input_text=sudoers_content,
-    )
-
-    # Set correct permissions
-    run(["sudo", "chmod", "0440", sudoers_path])
-
-    logger.info("Sudoers rule created: %s", sudoers_path)
+def enable_lingering():
+    """Keep the user's systemd instance (and with it the timers) running
+    without a login session."""
+    if user_units.lingering_enabled():
+        return
+    user = getpass.getuser()
+    logger.info("Enabling lingering for %s", user)
+    if subprocess.run(["loginctl", "enable-linger", user], capture_output=True).returncode != 0:
+        run(["sudo", "loginctl", "enable-linger", user])
 
 
 def build_on_calendar(frequency, update_time, weekday):
@@ -130,19 +148,14 @@ def build_on_calendar(frequency, update_time, weekday):
     raise ValueError(f"Unsupported pass_update_frequency: {frequency}")
 
 
-def make_service_content(base_dir, service_user, python_bin):
-    """Generate systemd service file content."""
-    user_line = f"User={service_user}\n" if service_user else ""
-
+def make_service_content(base_dir, python_bin):
+    """Generate systemd service file content (a user unit, hence no User=)."""
     return (
         "[Unit]\n"
         "Description=SATPI refresh TLE, predict passes, and schedule timers\n"
-        "After=network-online.target\n"
-        "Wants=network-online.target\n"
         "\n"
         "[Service]\n"
         "Type=oneshot\n"
-        f"{user_line}"
         f"WorkingDirectory={base_dir}\n"
         f"ExecStart={python_bin} {base_dir}/bin/update_tle.py\n"
         f"ExecStart={python_bin} {base_dir}/bin/predict_passes.py\n"
@@ -174,11 +187,13 @@ def parse_args():
         epilog="""
 WHAT THIS SCRIPT DOES:
   1. Reads scheduling configuration from config/config.ini
-  2. Generates systemd service unit (satpi-refresh.service)
-  3. Generates systemd timer unit (satpi-refresh.timer)
-  4. Creates passwordless sudo rule for systemctl operations
-  5. Links units into /etc/systemd/system/
-  6. Enables and starts the timer
+  2. Removes system-wide satpi units left by an older version (asks for sudo)
+  3. Enables lingering, so the timers run without a login session
+  4. Generates satpi-refresh.service and satpi-refresh.timer
+  5. Links them into ~/.config/systemd/user/ and starts the timer
+
+  If step 2 removed old units, schedule_passes.py runs right after step 3 to
+  recreate the pass timers as user units.
 
 REFRESH SERVICE WORKFLOW:
   The timer triggers automatically on schedule (daily or weekly) and runs:
@@ -188,13 +203,12 @@ REFRESH SERVICE WORKFLOW:
 
 CONFIGURATION:
   All settings are read from config/config.ini sections:
-  • [systemd]    - service_user: User account for the service
   • [scheduling] - frequency, time, weekday for refresh schedule
   • [paths]      - Log directory and Python interpreter path
 
-SUDOERS SETUP:
-  This script automatically creates /etc/sudoers.d/satpi-systemctl
-  allowing passwordless 'sudo systemctl' access for the service user.
+USER UNITS:
+  Everything runs as the account that calls this script. Check the timers
+  with: systemctl --user list-timers
 
 EXAMPLE:
   python3 bin/generate_refresh_units.py
@@ -227,7 +241,7 @@ def main() -> int:
         service_path = os.path.join(systemd_dir, "satpi-refresh.service")
         timer_path = os.path.join(systemd_dir, "satpi-refresh.timer")
 
-        service_user = config["systemd"]["service_user"]
+        service_user = config["systemd"].get("service_user")
         python_bin = config["paths"]["python_bin"]
 
         frequency = config["scheduling"]["frequency"].strip().upper()
@@ -238,26 +252,43 @@ def main() -> int:
 
         logger.info("Generating refresh units")
         logger.info("base_dir=%s", base_dir)
-        logger.info("service_user=%s", service_user)
+        if service_user and service_user != getpass.getuser():
+            logger.warning(
+                "[systemd] service_user=%s is ignored: the units run as %s, the "
+                "account running this script", service_user, getpass.getuser(),
+            )
         logger.info("python_bin=%s", python_bin)
         logger.info("on_calendar=%s", on_calendar)
 
+        if os.getuid() == 0:
+            raise RuntimeError("Run this as the satpi user, not as root.")
+        user_units.ensure_runtime_env()
+
+        had_legacy = bool(user_units.legacy_system_units())
+        remove_legacy_system_units()
+        enable_lingering()
+        user_units.check_user_manager()
+
+        if had_legacy:
+            # The old pass timers are gone: recreate them as user units first,
+            # so the station is without pass timers as briefly as possible.
+            run([python_bin, os.path.join(base_dir, "bin", "schedule_passes.py")])
+            logger.info("Pass timers recreated as user units")
+
         # Generate service and timer files
-        write_file(service_path, make_service_content(base_dir, service_user, python_bin))
+        write_file(service_path, make_service_content(base_dir, python_bin))
         write_file(timer_path, make_timer_content(on_calendar))
 
         logger.info("Wrote service unit: %s", service_path)
         logger.info("Wrote timer unit: %s", timer_path)
 
-        # Setup sudoers rule
-        setup_sudoers(service_user)
-
         # Link and enable units
-        run(["sudo", "systemctl", "link", "--force", service_path])
-        run(["sudo", "systemctl", "link", "--force", timer_path])
-        run(["sudo", "systemctl", "daemon-reload"])
-        run(["sudo", "systemctl", "enable", "--now", "satpi-refresh.timer"])
-
+        sc = user_units.user_systemctl_cmd
+        run(sc("link", "--force", service_path))
+        run(sc("link", "--force", timer_path))
+        run(sc("daemon-reload"))
+        run(sc("enable", "satpi-refresh.timer"))
+        run(sc("restart", "satpi-refresh.timer"))
         logger.info("Refresh units linked and timer enabled")
         return 0
 
