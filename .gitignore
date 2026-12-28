@@ -22,3 +22,7 @@ config/*.backup.*
 results/generated_units/
 *.save
 results/iq/
+
+# Compiled from src/ (run make there)
+bin/satpireceive
+bin/satpidecode
