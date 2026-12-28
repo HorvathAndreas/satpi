@@ -53,6 +53,10 @@ def str2bool(v: Optional[str]) -> bool:
 # --- Constants ---------------------------------------------------------------
 
 DECODE_TIMEOUT_SECONDS = 30 * 60
+RENDER_TIMEOUT_SECONDS = 5 * 60
+
+# The only pipeline satpirender can handle (LRPT of METEOR-M N2-3 / N2-4).
+SATPIRENDER_PIPELINE = "meteor_m2-x_lrpt"
 COPY_TIMEOUT_SECONDS = 30 * 60
 MAIL_TIMEOUT_SECONDS = 60
 DB_IMPORT_TIMEOUT_SECONDS = 120
@@ -289,6 +293,60 @@ def decode_pass(
         return False
 
     logger.info("Decode completed for %s", pass_id)
+    return True
+
+
+def render_pass(
+    config: Dict[str, Any],
+    pass_id: str,
+    pass_dir: str,
+    reception_payload: Dict[str, Any],
+) -> bool:
+    """Render finished images from the CADU file with satpirender.
+
+    Writes to <pass_dir>/satpirender/. A pass without data or with a pipeline
+    satpirender does not know is skipped and is not a failure.
+    """
+    pipeline = reception_payload.get("pipeline", "")
+    if pipeline != SATPIRENDER_PIPELINE:
+        logger.info("satpirender does not support pipeline '%s', skipping", pipeline)
+        return True
+    cadu_file = os.path.join(pass_dir, f"{pipeline}.cadu")
+    if not os.path.exists(cadu_file) or os.path.getsize(cadu_file) == 0:
+        logger.info("No CADU data in %s, nothing to render", pass_id)
+        return True
+
+    cfg = config.get("render", {})
+    cmd = [
+        config.get("paths", {}).get("python_bin", "python3"),
+        str(Path(__file__).resolve().parent / "satpirender.py"),
+        "--input", cadu_file,
+        "--output-dir", os.path.join(pass_dir, "satpirender"),
+    ]
+    if cfg.get("images"):
+        cmd += ["--images", cfg["images"]]
+    if cfg.get("fill_gaps", False):
+        cmd.append("--fill-gaps")
+    tle_file = config.get("paths", {}).get("tle_file")
+    if tle_file:
+        cmd += ["--tle", tle_file]
+    if cfg.get("overlay"):
+        cmd += ["--overlay", cfg["overlay"]]
+        for key, value in cfg.get("style", {}).items():
+            cmd += ["--" + key.replace("_", "-"), value]
+    # Northbound passes are received upside down.
+    if str(reception_payload.get("direction", "")).startswith("south"):
+        cmd.append("--rotate")
+
+    render_log = os.path.join(pass_dir, "satpirender.log")
+    rc = _run_with_timeout(cmd, timeout=RENDER_TIMEOUT_SECONDS, log_path=render_log)
+    if rc == 2:
+        logger.info("Nothing to render for %s (see %s)", pass_id, render_log)
+        return True
+    if rc != 0:
+        logger.error("Render failed (rc=%s). Full output: %s", rc, render_log)
+        return False
+    logger.info("Render completed for %s", pass_id)
     return True
 
 
@@ -559,6 +617,13 @@ EXAMPLES:
         help="Re-decode even when the success directory (e.g. MSU-MR/) already exists",
     )
     p.add_argument(
+        "--render",
+        type=str2bool,
+        nargs="?",
+        const="true",
+        help="Render images with satpirender (true/false, default: config [render] enabled)",
+    )
+    p.add_argument(
         "--copy",
         type=str2bool,
         nargs="?",
@@ -659,14 +724,15 @@ def main() -> int:
 
     # Determine execution steps: CLI args override config defaults
     decode_enabled = args.decode if args.decode is not None else config.get("decode", {}).get("enabled", False)
+    render_enabled = args.render if args.render is not None else config.get("render", {}).get("enabled", False)
     copy_enabled = args.copy if args.copy is not None else config.get("copytarget", {}).get("enabled", False)
     notify_enabled = args.notify if args.notify is not None else config.get("notify", {}).get("enabled", False)
     db_enabled = args.db if args.db is not None else config.get("database", {}).get("enabled", False)
     plots_enabled = args.plots if args.plots is not None else config.get("plots", {}).get("enabled", False)
 
     logger.info(
-        "Execution flags: decode=%s db=%s plots=%s copy=%s notify=%s",
-        decode_enabled, db_enabled, plots_enabled, copy_enabled, notify_enabled,
+        "Execution flags: decode=%s render=%s db=%s plots=%s copy=%s notify=%s",
+        decode_enabled, render_enabled, db_enabled, plots_enabled, copy_enabled, notify_enabled,
     )
 
     # Process passes
@@ -688,10 +754,11 @@ def main() -> int:
 
             # Execute enabled steps in correct order:
             # 1. Decode (CADU -> images via SatDump offline pipeline)
-            # 2. DB Import (populate database with samples)
-            # 3. Plots (generate plots from database data)
-            # 4. Copy (copy everything — including decoded images and plots — to remote)
-            # 5. Notify (send notification with link to copied files)
+            # 2. Render (CADU -> images via satpirender)
+            # 3. DB Import (populate database with samples)
+            # 4. Plots (generate plots from database data)
+            # 5. Copy (copy everything — including decoded images and plots — to remote)
+            # 6. Notify (send notification with link to copied files)
             copy_ok = False
             target = None
             link = None
@@ -706,6 +773,12 @@ def main() -> int:
                     force=args.force_decode,
                 ):
                     logger.warning("Decode step failed for %s", pass_id)
+                    failed_count += 1
+
+            if render_enabled:
+                logger.info("Step: Render")
+                if not render_pass(config, pass_id, pass_dir, reception_payload):
+                    logger.warning("Render step failed for %s", pass_id)
                     failed_count += 1
 
             if db_enabled:

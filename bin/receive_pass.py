@@ -43,6 +43,9 @@ logger = logging.getLogger("satpi.receive_pass")
 # margin) for it to finish rather than failing the pass.
 SDR_LOCK_TIMEOUT = 90
 
+# The only pipeline satpidecode can handle (LRPT 72k of METEOR-M N2-3 / N2-4).
+SATPIDECODE_PIPELINE = "meteor_m2-x_lrpt"
+
 
 def setup_logger() -> None:
     """Setup logging to stderr."""
@@ -172,22 +175,11 @@ def write_reception_json(pass_dir: str, reception_data: Dict[str, Any]) -> None:
         logger.warning("Could not save reception.json: %s", e)
 
 
-def _start_iq_tee(
-    config: Dict[str, Any],
-    pass_id: str,
-    pass_dir: str,
-    frequency_hz: int,
-    sample_rate: float,
-    gain: float,
-    source_id: str,
-    bias_t: bool,
-) -> Optional[IqTee]:
-    """Start the IQ recording tee if [iq_recording] is enabled.
-
-    Returns None if recording is disabled or cannot be started; the caller
-    then lets SatDump open the dongle directly, so a recording problem never
-    costs the reception itself.
-    """
+def _iq_recording_path(
+    config: Dict[str, Any], pass_id: str,
+) -> Optional[str]:
+    """Return the file for the IQ recording, or None if it is disabled or
+    there is no room for it."""
     iq_cfg = config.get("iq_recording", {})
     if not iq_cfg.get("enabled", False):
         return None
@@ -207,8 +199,50 @@ def _start_iq_tee(
             free_gb, iq_dir, min_free_gb,
         )
         return None
+    station = str(config.get("station", {}).get("name", "satpi")).strip() or "satpi"
+    return os.path.join(iq_dir, f"{pass_id}_{station}.cu8")
 
-    if bias_t:
+
+def _check_software(
+    config: Dict[str, Any], receiver: str, decoder: str, pipeline: str,
+) -> Optional[str]:
+    """Return an error text if the programs chosen in [software] cannot be
+    used for this pass. There is deliberately no fallback to other programs."""
+    software = config.get("software", {})
+    for name in (receiver, decoder):
+        path = software.get(f"{name}_bin")
+        if path and not (os.path.isfile(path) and os.access(path, os.X_OK)):
+            return f"{name} not found or not executable: {path}"
+    if decoder == "satpidecode" and pipeline != SATPIDECODE_PIPELINE:
+        return f"satpidecode does not support pipeline {pipeline}"
+    return None
+
+
+def _start_iq_tee(
+    config: Dict[str, Any],
+    pass_id: str,
+    pass_dir: str,
+    frequency_hz: int,
+    sample_rate: float,
+    gain: float,
+    source_id: str,
+    bias_t: bool,
+    receiver: str,
+    decoder: str,
+) -> Optional[IqTee]:
+    """Start the IQ tee if this pass needs one: to record the IQ stream, to
+    read the dongle with satpireceive, or to feed satpidecode.
+
+    Returns None if it is not needed or cannot be started. With rtl_sdr and
+    satdump the caller then lets SatDump open the dongle directly; any other
+    selection fails the pass.
+    """
+    iq_path = _iq_recording_path(config, pass_id)
+    if iq_path is None and receiver == "rtl_sdr" and decoder == "satdump":
+        return None
+
+    use_satpireceive = receiver == "satpireceive"
+    if bias_t and not use_satpireceive:
         # rtl_sdr cannot switch the bias-T itself.
         try:
             subprocess.run(["rtl_biast", "-d", str(source_id), "-b", "1"],
@@ -216,20 +250,23 @@ def _start_iq_tee(
         except (OSError, subprocess.TimeoutExpired) as e:
             logger.warning("Could not enable bias-T via rtl_biast: %s", e)
 
-    station = str(config.get("station", {}).get("name", "satpi")).strip() or "satpi"
-    iq_path = os.path.join(iq_dir, f"{pass_id}_{station}.cu8")
     tee = IqTee(
         iq_path=iq_path,
         frequency_hz=int(frequency_hz),
         sample_rate=int(sample_rate),
         gain=float(gain),
         device=str(source_id),
-        rtl_sdr_log=os.path.join(pass_dir, "rtl_sdr.log"),
+        rtl_sdr_log=os.path.join(pass_dir, f"{receiver}.log"),
+        satpireceive_bin=config["software"]["satpireceive_bin"] if use_satpireceive else None,
+        bias_t=bias_t,
+        serve_rtl_tcp=decoder == "satdump",
     )
     if not tee.start():
-        logger.error("IQ tee could not be started — falling back to direct SatDump reception")
+        logger.error("IQ tee could not be started")
         return None
-    logger.info("Recording IQ to %s (%.1f GB free)", iq_path, free_gb)
+    if iq_path is not None:
+        logger.info("Recording IQ to %s (%.1f GB free)", iq_path,
+                    shutil.disk_usage(os.path.dirname(iq_path)).free / 1e9)
     return tee
 
 
@@ -239,6 +276,8 @@ def _finish_iq_tee(
     """Stop the tee and write the JSON sidecar next to the IQ file."""
     tee.stop()
     meta = tee.metadata()
+    if tee.iq_path is None:
+        return meta
     meta.update({
         "pass_id": pass_id,
         "satellite": satellite,
@@ -262,7 +301,7 @@ def _finish_iq_tee(
         )
     if meta["bytes_not_forwarded_to_satdump"]:
         logger.warning(
-            "%d bytes were recorded but not forwarded to SatDump (SatDump too slow)",
+            "%d bytes were recorded but not forwarded to the decoder (decoder too slow)",
             meta["bytes_not_forwarded_to_satdump"],
         )
     return meta
@@ -274,7 +313,11 @@ def receive_satellite_pass(
     pass_id: str,
     testmode: bool = False,
 ) -> tuple[bool, Optional[str]]:
-    """Receive a satellite pass via SatDump and collect per-sample telemetry.
+    """Receive a satellite pass and collect per-sample telemetry.
+
+    [software] in config.ini selects the programs: receiver (rtl_sdr or
+    satpireceive) reads the dongle, decoder (satdump or satpidecode) turns the
+    IQ stream into a CADU file. The text below says SatDump for both decoders.
 
     Performs *only* the live demodulation step (no offline decode — that
     runs in post_processing.py). While SatDump is running, a reader thread
@@ -331,6 +374,10 @@ def receive_satellite_pass(
     sample_rate = hardware.get("sample_rate", 2.4e6)
     bias_t = hardware.get("bias_t", True)
 
+    software = config.get("software", {})
+    receiver = software.get("receiver", "rtl_sdr")
+    decoder = software.get("decoder", "satdump")
+
     # From here on out, mirror all log output into the pass directory.
     with pass_log_file(logger, pass_dir, "receive_pass.log"):
         attempt_started = datetime.now(timezone.utc)
@@ -371,12 +418,17 @@ def receive_satellite_pass(
                 )
             logger.info("Receiving %s for %d seconds", satellite, duration_sec)
 
-            # Optional raw IQ recording: the tee owns the dongle and serves
-            # the stream to SatDump over a local rtl_tcp-style socket.
-            iq_tee = _start_iq_tee(
-                config, pass_id, pass_dir, frequency_hz, sample_rate,
-                gain, source_id, bias_t,
-            )
+            # The tee owns the dongle, optionally records the raw IQ stream
+            # and serves it to the decoder over a local rtl_tcp-style socket.
+            logger.info("Reception software: receiver=%s decoder=%s", receiver, decoder)
+            software_error = _check_software(config, receiver, decoder, pipeline)
+            if software_error is None:
+                iq_tee = _start_iq_tee(
+                    config, pass_id, pass_dir, frequency_hz, sample_rate,
+                    gain, source_id, bias_t, receiver, decoder,
+                )
+                if iq_tee is None and (receiver, decoder) != ("rtl_sdr", "satdump"):
+                    software_error = f"{receiver} delivered no samples (see {receiver}.log)"
             # The dongle is only opened once the tee has started (or failed),
             # so measure the remaining window again.
             if iq_tee is not None and not testmode:
@@ -384,39 +436,57 @@ def receive_satellite_pass(
                     pass_data, pre_start_sec, post_stop_sec,
                 )
 
-            # Live demod only — no --finish_processing, no decode in this process.
-            cmd = ["satdump", "live", pipeline, pass_dir]
-            if iq_tee is not None:
-                cmd.extend([
-                    "--source", "rtltcp",
-                    "--ip_address", "127.0.0.1",
-                    "--port", str(iq_tee.port),
-                    "--gain", str(int(round(float(gain)))),
-                ])
+            decoder_dir = os.path.join(pass_dir, "satpidecode")
+            cmd: List[str] = []
+            if software_error is not None:
+                pass
+            elif decoder == "satpidecode":
+                assert iq_tee is not None
+                cmd = [
+                    config["software"]["satpidecode_bin"],
+                    "--input", "-",
+                    "--sample-rate", str(int(sample_rate)),
+                    "--output-dir", decoder_dir,
+                    "--status", "10",
+                ]
+                # Northbound passes are received upside down.
+                if str(pass_data.get("direction", "")).startswith("south"):
+                    cmd.append("--rotate")
             else:
+                # Live demod only — no --finish_processing, no decode in this process.
+                cmd = ["satdump", "live", pipeline, pass_dir]
+                if iq_tee is not None:
+                    cmd.extend([
+                        "--source", "rtltcp",
+                        "--ip_address", "127.0.0.1",
+                        "--port", str(iq_tee.port),
+                        "--gain", str(int(round(float(gain)))),
+                    ])
+                else:
+                    cmd.extend([
+                        "--source", "rtlsdr",
+                        "--device-id", str(source_id),
+                        "--gain", str(float(gain)),
+                    ])
+                    if bias_t:
+                        cmd.append("--bias-t")
                 cmd.extend([
-                    "--source", "rtlsdr",
-                    "--device-id", str(source_id),
-                    "--gain", str(float(gain)),
+                    "--samplerate", str(int(sample_rate)),
+                    "--frequency", str(int(frequency_hz)),
+                    "--timeout", str(duration_sec),
                 ])
-                if bias_t:
-                    cmd.append("--bias-t")
-            cmd.extend([
-                "--samplerate", str(int(sample_rate)),
-                "--frequency", str(int(frequency_hz)),
-                "--timeout", str(duration_sec),
-            ])
-            if bandwidth_hz:
-                cmd.extend(["--bandwidth", str(int(bandwidth_hz))])
+                if bandwidth_hz:
+                    cmd.extend(["--bandwidth", str(int(bandwidth_hz))])
 
-            logger.info("Command: %s", " ".join(cmd))
+            if cmd:
+                logger.info("Command: %s", " ".join(cmd))
 
             sampler = _make_sampler(config, satellite)
             samples: List[Dict[str, Any]] = []
-            satdump_log = os.path.join(pass_dir, "satdump_live.log")
+            satdump_log = os.path.join(pass_dir, f"{decoder}_live.log")
             rc: Optional[int] = None
             timed_out = False
-            error: Optional[str] = None
+            error: Optional[str] = software_error
             iq_meta: Optional[Dict[str, Any]] = None
 
             # Append, never truncate: a retry of the same pass must not wipe
@@ -429,17 +499,19 @@ def receive_satellite_pass(
                 lf.flush()
                 proc = None
                 try:
-                    proc = subprocess.Popen(
-                        cmd,
-                        stdout=subprocess.PIPE,
-                        stderr=subprocess.STDOUT,
-                        text=True,
-                        bufsize=1,
-                    )
+                    if error is None:
+                        proc = subprocess.Popen(
+                            cmd,
+                            stdin=subprocess.PIPE if decoder == "satpidecode" else None,
+                            stdout=subprocess.PIPE,
+                            stderr=subprocess.STDOUT,
+                            text=True,
+                            bufsize=1,
+                        )
                 except FileNotFoundError:
-                    error = "satdump not found. Is it installed?"
+                    error = f"{decoder} not found. Is it installed?"
                 except Exception as e:
-                    error = f"Failed to launch satdump: {e}"
+                    error = f"Failed to launch {decoder}: {e}"
 
                 if proc is not None:
                     def _reader() -> None:
@@ -456,17 +528,31 @@ def receive_satellite_pass(
                     reader_thread = threading.Thread(target=_reader, daemon=True)
                     reader_thread.start()
 
+                    if decoder == "satpidecode":
+                        # satpidecode has no timeout of its own: it ends when
+                        # the stream ends, i.e. when the receiver is stopped.
+                        assert iq_tee is not None
+                        iq_tee.attach_pipe(proc.stdin)
+                        try:
+                            proc.wait(timeout=duration_sec)
+                            logger.error("Reception ended early (receiver running: %s)",
+                                         iq_tee.is_alive())
+                        except subprocess.TimeoutExpired:
+                            pass
+                        iq_tee.stop()
+
                     # SatDump's own --timeout exits the pipeline cleanly. We add a
                     # generous wall-clock safety net on top in case it hangs.
+                    # satpidecode only has to write its images at this point.
                     try:
-                        rc = proc.wait(timeout=duration_sec + 30)
+                        rc = proc.wait(timeout=duration_sec + 30 if decoder == "satdump" else 120)
                     except subprocess.TimeoutExpired:
-                        logger.error("Reception exceeded wall-clock budget, terminating satdump")
+                        logger.error("Reception exceeded wall-clock budget, terminating %s", decoder)
                         proc.terminate()
                         try:
                             rc = proc.wait(timeout=10)
                         except subprocess.TimeoutExpired:
-                            logger.error("SatDump did not respond to SIGTERM; sending SIGKILL")
+                            logger.error("%s did not respond to SIGTERM; sending SIGKILL", decoder)
                             proc.kill()
                             rc = proc.wait()
                         timed_out = True
@@ -483,21 +569,32 @@ def receive_satellite_pass(
             sampler.stop()
             samples = sampler.samples
 
+        if decoder == "satpidecode" and software_error is None:
+            # post_processing.py expects the CADU file where SatDump puts it.
+            try:
+                os.replace(os.path.join(decoder_dir, f"{pipeline}.cadu"),
+                           os.path.join(pass_dir, f"{pipeline}.cadu"))
+            except OSError as e:
+                logger.error("No CADU file from satpidecode: %s", e)
+            if rc == 2:
+                # Ran fine but found no signal; SatDump reports rc 0 for that.
+                rc = 0
+
         if error:
             logger.error("%s", error)
             status = "failed"
         elif timed_out:
             logger.warning(
-                "satdump exceeded wall-clock budget and was terminated (rc=%s). "
+                "%s exceeded wall-clock budget and was terminated (rc=%s). "
                 "Checking for output data anyway...",
-                rc,
+                decoder, rc,
             )
             status = "timeout"
         elif rc is not None and rc != 0:
-            error = f"satdump exited with rc={rc}"
+            error = f"{decoder} exited with rc={rc}"
             logger.error(
-                "satdump exited with error rc=%s (see %s for full output)",
-                rc, satdump_log,
+                "%s exited with error rc=%s (see %s for full output)",
+                decoder, rc, satdump_log,
             )
             status = "failed"
         else:
@@ -512,6 +609,8 @@ def receive_satellite_pass(
             "timestamp": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
             "reception_status": status,
             "satdump_rc": rc,
+            "receiver": receiver,
+            "decoder": decoder,
             "error": error,
             "attempt_started": attempt_started.isoformat().replace("+00:00", "Z"),
             "satellite": satellite,

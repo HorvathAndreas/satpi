@@ -93,7 +93,7 @@ sudo apt full-upgrade -y
 sudo apt install -y \
   git cmake build-essential pkg-config curl wget jq \
   python3 python3-skyfield python3-numpy python3-pip python3-venv \
-  python3-openai python3-reportlab \
+  python3-openai python3-reportlab python3-pil \
   sqlite3 \
   rtl-sdr librtlsdr-dev \
   ffmpeg \

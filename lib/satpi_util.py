@@ -17,6 +17,7 @@ from typing import Optional
 BASE_DIR = Path(__file__).resolve().parent.parent
 DEFAULT_CONFIG_PATH = BASE_DIR / "config" / "config.ini"
 EPHEMERIS_FILE = "de421.bsp"
+EPHEMERIS_DIR = BASE_DIR / "lib" / "data"
 EPHEMERIS_DOWNLOAD_DIR = "/tmp/skyfield"
 
 
@@ -46,12 +47,12 @@ def normalize_sat_name(name: str) -> str:
 def skyfield_loader():
     """Skyfield Loader for the directory that holds the DE421 ephemeris.
 
-    Uses the copy in the satpi base directory when it is there, so nothing
-    has to be downloaded. Only without that copy does Skyfield download the
+    Uses the copy in lib/data when it is there, so nothing has to be
+    downloaded. Only without that copy does Skyfield download the
     file to a temporary directory (which is empty again after a reboot).
     """
     from skyfield.api import Loader
 
-    if (BASE_DIR / EPHEMERIS_FILE).is_file():
-        return Loader(str(BASE_DIR))
+    if (EPHEMERIS_DIR / EPHEMERIS_FILE).is_file():
+        return Loader(str(EPHEMERIS_DIR))
     return Loader(EPHEMERIS_DOWNLOAD_DIR)

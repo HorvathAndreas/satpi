@@ -11,6 +11,8 @@ Features
 	•	Skyfield-based pass prediction
 	•	systemd-based scheduling
 	•	SatDump live reception and offline decode
+	•	own receiver, LRPT decoder and image renderer for METEOR-M (optional, see src/README.md)
+	•	rendered images with coastlines, borders and cities
 	•	structured reception.json output per pass
 	•	automatic skyplot and timechart rendering
 	•	SQLite-based reception database
@@ -65,6 +67,7 @@ Software
 	•	python3-skyfield
 	•	python3-numpy
 	•	python3-matplotlib
+	•	python3-pil
 	•	sqlite3
 	•	rclone
 	•	msmtp
@@ -79,9 +82,9 @@ Generates per-pass systemd service and timer units for all relevant future passe
 	4.	receive_orchestrator.py
 Runs the per-pass chain triggered by the generated timer: starts receive_pass.py, then hands off to post_processing.py.
 	5.	receive_pass.py
-Starts SatDump in live mode for the pass window and records structured reception data (SNR, BER, sync state, azimuth/elevation samples) into reception.json alongside the raw CADU stream.
+Starts SatDump (or satpireceive and satpidecode, see [software] in config.ini) for the pass window and records structured reception data (SNR, BER, sync state, azimuth/elevation samples) into reception.json alongside the raw CADU stream.
 	6.	post_processing.py
-Decodes the CADU stream via SatDump, imports pass metrics into SQLite, renders plots, copies output, and optionally sends a notification email.
+Decodes the CADU stream via SatDump, renders images with satpirender, imports pass metrics into SQLite, renders plots, copies output, and optionally sends a notification email.
 	7.	generate_refresh_units.py
 Creates the higher-level refresh service and timer that periodically updates the overall planning state of the system.
 
@@ -103,10 +106,14 @@ satpi/
 │   ├── query_reception_db.py
 │   ├── receive_orchestrator.py
 │   ├── receive_pass.py
+│   ├── satpirender.py
 │   ├── schedule_passes.py
 │   ├── test_reception.py
 │   └── update_tle.py
 ├── lib/
+│   ├── data/
+│   ├── geo_map.py
+│   ├── iq_tee.py
 │   ├── log_setup.py
 │   ├── parse_frequency.py
 │   ├── pass_sampler.py
@@ -129,6 +136,7 @@ satpi/
 ├── scripts/
 │   ├── install_base.sh
 │   └── thin_noise_floor_db.py
+├── src/                  satpireceive and satpidecode (C++)
 ├── systemd/
 │   ├── satpi-refresh.service
 │   └── satpi-refresh.timer
@@ -185,11 +193,19 @@ Single-pass workflow integrator, started by the per-pass systemd service. Looks 
 
 bin/receive_pass.py
 
-Captures one scheduled pass. Prepares the pass-specific output directory, starts SatDump in live mode for the pass window, records structured per-sample reception data (SNR, BER, Viterbi/Deframer state, azimuth/elevation) into reception.json, and saves the raw CADU stream. Does not decode, import, plot, or notify — that is post_processing.py's job. Supports --testmode (uses [testing] duration_seconds instead of the real pass duration).
+Captures one scheduled pass. Prepares the pass-specific output directory, starts the programs selected in [software] (SatDump in live mode by default, or satpireceive and satpidecode) for the pass window, records structured per-sample reception data (SNR, BER, Viterbi/Deframer state, azimuth/elevation) into reception.json, and saves the raw CADU stream. Does not decode, import, plot, or notify — that is post_processing.py's job. Supports --testmode (uses [testing] duration_seconds instead of the real pass duration).
 
 bin/post_processing.py
 
-Runs the configurable post-capture chain for one or more passes: offline SatDump decode of the CADU stream, SQLite import (import_to_db.py), plot rendering (plot_reception.py), rclone copy, and email notification. Each step can be forced on/off via --decode/--copy/--notify/--db/--plots, independent of the config.ini defaults. Accepts --pass-id, --reception-json, --pass-output-dir, or --last N to select passes, and --force-decode to redo decoding even if output already exists. Logs to post_processing.log inside the pass directory.
+Runs the configurable post-capture chain for one or more passes: offline SatDump decode of the CADU stream, image rendering (satpirender.py), SQLite import (import_to_db.py), plot rendering (plot_reception.py), rclone copy, and email notification. Each step can be forced on/off via --decode/--render/--copy/--notify/--db/--plots, independent of the config.ini defaults. Accepts --pass-id, --reception-json, --pass-output-dir, or --last N to select passes, and --force-decode to redo decoding even if output already exists. Logs to post_processing.log inside the pass directory.
+
+bin/satpirender.py
+
+Renders finished images from the CADU file of a METEOR-M pass: single channels, infrared, colored infrared and RGB. With orbit data it colors the sea and writes a second copy of each image with coastlines, borders, capitals and other large cities. Settings: [render] in config.ini. Can also be run by hand, see src/README.md.
+
+src/
+
+satpireceive (reads the RTL-SDR, writes raw IQ data) and satpidecode (METEOR-M LRPT decoder: IQ data to CADU frames and raw images), written in C++. Optional; build with make in src/ and select them in the [software] section of config.ini.
 
 bin/plot_reception.py
 
@@ -485,7 +501,8 @@ results/passes/2026-04-10_16-07-30_METEOR-M2_4/
 A pass directory may contain:
 	•	reception.json
 	•	<pipeline>.cadu (raw CADU stream)
-	•	receive_pass.log, satdump_live.log, post_processing.log
+	•	receive_pass.log, satdump_live.log or satpidecode_live.log, post_processing.log
+	•	satpirender/ (rendered images, *_map.png with the map)
 	•	<pass_id>_skyplot.png, <pass_id>_snr.png, <pass_id>_states.png
 	•	decoded image products
 	•	MSU-MR/ or AVHRR/

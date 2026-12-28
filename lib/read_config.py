@@ -80,6 +80,12 @@ KNOWN_KEYS: Dict[str, Set[str]] = {
         "upload_enabled", "rclone_remote", "rclone_path", "create_link",
     },
     "iq_recording": {"enabled", "output_dir", "keep_days", "min_free_gb"},
+    "render": {
+        "enabled", "images", "fill_gaps", "overlay",
+        "color_coast", "color_borders", "color_capitals", "color_metropolises",
+        "color_text", "text_size",
+    },
+    "software": {"receiver", "decoder", "satpireceive_bin", "satpidecode_bin"},
     "processing_thresholds": {
         "score_fair", "score_good",
         "channel_stddev_fair", "channel_stddev_good",
@@ -95,6 +101,10 @@ SATELLITE_KEYS: Set[str] = {
     "pipeline", "pass_direction", "pass_timeslot",
     "decoder_pipeline", "decode_input_level", "success_dir_relpath",
 }
+
+# Reception software selectable in [software]
+VALID_RECEIVERS: Set[str] = {"rtl_sdr", "satpireceive"}
+VALID_DECODERS: Set[str] = {"satdump", "satpidecode"}
 
 VALID_DIRECTIONS: Set[str] = {
     "all",
@@ -241,6 +251,8 @@ def _parse_sections(
         ("loxone",      _parse_loxone),
         ("noise_floor", _parse_noise_floor),
         ("iq_recording", _parse_iq_recording),
+        ("software", _parse_software),
+        ("render", _parse_render),
     ]
     for key, fn in optional_parsers:
         if not parser.has_section(key):
@@ -603,6 +615,48 @@ def _parse_iq_recording(p: configparser.ConfigParser) -> Dict[str, Any]:
         ),
         "keep_days": p.getfloat("iq_recording", "keep_days", fallback=3.0),
         "min_free_gb": p.getfloat("iq_recording", "min_free_gb", fallback=20.0),
+    }
+
+
+def _parse_software(p: configparser.ConfigParser) -> Dict[str, Any]:
+    """Which program reads the RTL-SDR and which one decodes the IQ stream."""
+    base_dir = os.path.abspath(os.path.expanduser(p.get("paths", "base_dir").strip()))
+    receiver = p.get("software", "receiver", fallback="rtl_sdr").strip().lower()
+    decoder = p.get("software", "decoder", fallback="satdump").strip().lower()
+    if receiver not in VALID_RECEIVERS:
+        raise ValueError(f"receiver '{receiver}' not in {sorted(VALID_RECEIVERS)}")
+    if decoder not in VALID_DECODERS:
+        raise ValueError(f"decoder '{decoder}' not in {sorted(VALID_DECODERS)}")
+    return {
+        "receiver": receiver,
+        "decoder": decoder,
+        "satpireceive_bin": _resolve_path(
+            base_dir, p.get("software", "satpireceive_bin", fallback="bin/satpireceive")
+        ),
+        "satpidecode_bin": _resolve_path(
+            base_dir, p.get("software", "satpidecode_bin", fallback="bin/satpidecode")
+        ),
+    }
+
+
+def _parse_render(p: configparser.ConfigParser) -> Dict[str, Any]:
+    # Color and text size: only keys that are present; satpirender has the defaults.
+    # "#" starts a comment in this file, "= #ffd84a" would silently be empty.
+    style = {}
+    for key in ("color_coast", "color_borders", "color_capitals", "color_metropolises",
+                "color_text", "text_size"):
+        if p.has_option("render", key):
+            value = p.get("render", key).strip()
+            if not value:
+                raise ConfigError(f"[render] {key} is empty (write colors as ffd84a, without #)")
+            style[key] = value
+    return {
+        "overlay": p.get("render", "overlay", fallback="").replace(" ", ""),
+        "style": style,
+        "enabled": p.getboolean("render", "enabled", fallback=False),
+        # Checked by satpirender itself; empty = all images that make sense
+        "images": p.get("render", "images", fallback="").replace(" ", ""),
+        "fill_gaps": p.getboolean("render", "fill_gaps", fallback=False),
     }
 
 

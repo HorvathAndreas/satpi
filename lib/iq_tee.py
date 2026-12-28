@@ -56,14 +56,25 @@ class IqTee:
 
     def __init__(
         self,
-        iq_path: str,
+        iq_path: Optional[str],
         frequency_hz: int,
         sample_rate: int,
         gain: float,
         device: str = "0",
         rtl_sdr_log: Optional[str] = None,
+        satpireceive_bin: Optional[str] = None,
+        bias_t: bool = False,
+        serve_rtl_tcp: bool = True,
     ) -> None:
+        # iq_path None: only forward the stream, do not record it.
+        # satpireceive_bin None: read the dongle with rtl_sdr.
+        # serve_rtl_tcp True: SatDump connects to a local socket (self.port).
+        # serve_rtl_tcp False: the stream goes to a pipe, see attach_pipe().
         self.iq_path = iq_path
+        self.satpireceive_bin = satpireceive_bin
+        self.bias_t = bias_t
+        self.serve_rtl_tcp = serve_rtl_tcp
+        self.receiver_version: Optional[str] = None
         self.frequency_hz = int(frequency_hz)
         self.sample_rate = int(sample_rate)
         self.gain = float(gain)
@@ -96,22 +107,37 @@ class IqTee:
         """Start rtl_sdr and the local server. Returns False if no samples
         arrive within *startup_wait* seconds (dongle busy, rtl_sdr missing…);
         in that case everything is torn down again."""
-        os.makedirs(os.path.dirname(self.iq_path), exist_ok=True)
+        if self.iq_path is not None:
+            os.makedirs(os.path.dirname(self.iq_path), exist_ok=True)
 
-        self._server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        self._server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        self._server.bind(("127.0.0.1", 0))
-        self._server.listen(1)
-        self.port = self._server.getsockname()[1]
+        if self.serve_rtl_tcp:
+            self._server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            self._server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            self._server.bind(("127.0.0.1", 0))
+            self._server.listen(1)
+            self.port = self._server.getsockname()[1]
 
-        cmd = [
-            "rtl_sdr",
-            "-d", self.device,
-            "-f", str(self.frequency_hz),
-            "-s", str(self.sample_rate),
-            "-g", str(self.gain),
-            "-",
-        ]
+        if self.satpireceive_bin is not None:
+            self.receiver_version = self._query_version(self.satpireceive_bin)
+            cmd = [
+                self.satpireceive_bin,
+                "--device", self.device,
+                "--frequency", str(self.frequency_hz),
+                "--sample-rate", str(self.sample_rate),
+                "--gain", str(self.gain),
+                "--stdout",
+            ]
+            if self.bias_t:
+                cmd.append("--bias-t")
+        else:
+            cmd = [
+                "rtl_sdr",
+                "-d", self.device,
+                "-f", str(self.frequency_hz),
+                "-s", str(self.sample_rate),
+                "-g", str(self.gain),
+                "-",
+            ]
         logger.info("IQ tee command: %s", " ".join(cmd))
         try:
             self._log_fh = open(self.rtl_sdr_log, "ab") if self.rtl_sdr_log else None
@@ -122,7 +148,7 @@ class IqTee:
                 bufsize=0,
             )
         except OSError as e:
-            logger.error("Could not start rtl_sdr: %s", e)
+            logger.error("Could not start %s: %s", cmd[0], e)
             self.stop()
             return False
 
@@ -131,7 +157,10 @@ class IqTee:
         except OSError:
             pass
 
-        for target in (self._read_loop, self._write_loop, self._serve_loop):
+        targets = [self._read_loop, self._write_loop]
+        if self.serve_rtl_tcp:
+            targets.append(self._serve_loop)
+        for target in targets:
             t = threading.Thread(target=target, daemon=True)
             t.start()
             self._threads.append(t)
@@ -146,11 +175,32 @@ class IqTee:
         if self.bytes_read > 0:
             return True
         logger.error(
-            "rtl_sdr delivered no samples within %.0fs (rc=%s)",
-            startup_wait, self._proc.poll(),
+            "%s delivered no samples within %.0fs (rc=%s)",
+            os.path.basename(cmd[0]), startup_wait, self._proc.poll(),
         )
         self.stop()
         return False
+
+    @staticmethod
+    def _query_version(binary: str) -> Optional[str]:
+        """Version number from '<binary> --version' ("satpireceive 1.2.0")."""
+        try:
+            out = subprocess.run([binary, "--version"], capture_output=True,
+                                 text=True, timeout=5).stdout.split()
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+        return out[-1] if out else None
+
+    def attach_pipe(self, pipe) -> None:
+        """Feed the stream to *pipe* (stdin of the decoder) until the receiver
+        ends, then close it so that the decoder sees the end of the data."""
+        try:
+            fcntl.fcntl(pipe.fileno(), F_SETPIPE_SZ, PIPE_BUFFER_BYTES)
+        except OSError:
+            pass
+        t = threading.Thread(target=self._pipe_loop, args=(pipe,), daemon=True)
+        t.start()
+        self._threads.append(t)
 
     def is_alive(self) -> bool:
         return self._proc is not None and self._proc.poll() is None
@@ -171,6 +221,11 @@ class IqTee:
             pass
         for s in (self._client, self._server):
             if s is not None:
+                try:
+                    # Wakes a thread that is still waiting in accept().
+                    s.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
                 try:
                     s.close()
                 except OSError:
@@ -195,6 +250,9 @@ class IqTee:
             "frequency_hz": self.frequency_hz,
             "gain": self.gain,
             "device": self.device,
+            "bias_t": self.bias_t,
+            "receiver": "satpireceive" if self.satpireceive_bin is not None else "rtl_sdr",
+            "receiver_version": self.receiver_version,
             "size_bytes": self.bytes_written,
             "samples": self.bytes_written // BYTES_PER_SAMPLE,
             # Wall-clock arrival of the first/last block in this process. The
@@ -235,10 +293,11 @@ class IqTee:
                 self.last_chunk_utc = now
                 self.bytes_read += len(chunk)
 
-                try:
-                    self._file_queue.put_nowait(chunk)
-                except queue.Full:
-                    self.bytes_dropped_for_file += len(chunk)
+                if self.iq_path is not None:
+                    try:
+                        self._file_queue.put_nowait(chunk)
+                    except queue.Full:
+                        self.bytes_dropped_for_file += len(chunk)
 
                 if self._client_ready.is_set():
                     try:
@@ -255,6 +314,8 @@ class IqTee:
                 pass
 
     def _write_loop(self) -> None:
+        if self.iq_path is None:
+            return
         try:
             with open(self.iq_path, "wb", buffering=0) as out:
                 while True:
@@ -304,6 +365,27 @@ class IqTee:
             self._client_ready.clear()
             try:
                 client.close()
+            except OSError:
+                pass
+
+    def _pipe_loop(self, pipe) -> None:
+        fd = pipe.fileno()
+        self._client_ready.set()
+        try:
+            while True:
+                chunk = self._queue.get()
+                if chunk is None:
+                    break
+                view = memoryview(chunk)
+                while view:
+                    view = view[os.write(fd, view):]
+        except OSError as e:
+            if not self._stop.is_set():
+                logger.warning("Decoder stopped reading from IQ tee: %s", e)
+        finally:
+            self._client_ready.clear()
+            try:
+                pipe.close()
             except OSError:
                 pass
 
