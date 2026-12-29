@@ -2,7 +2,7 @@ satpi
 
 Autonomous, config-driven weather satellite reception pipeline for Raspberry Pi.
 
-satpi is a headless workflow for automated weather satellite reception. It downloads and filters TLE data, predicts passes, generates per-pass systemd timers, runs SatDump for live reception, stores structured reception metadata, renders reception plots, imports pass metrics into SQLite, uploads successful results, and can send notification emails.
+satpi is a headless workflow for automated weather satellite reception. It downloads and filters TLE data, predicts passes, generates per-pass systemd timers, receives with SatDump or with its own programs for METEOR-M, stores structured reception metadata, renders reception plots, imports pass metrics into SQLite, uploads successful results, and can send notification emails.
 
 Features
 	•	headless, autonomous workflow
@@ -13,6 +13,8 @@ Features
 	•	SatDump live reception and offline decode
 	•	own receiver, LRPT decoder and image renderer for METEOR-M (optional, see src/README.md)
 	•	rendered images with coastlines, borders and cities
+	•	measurement of the best gain and bias-T setting during a pass
+	•	optional recording of the raw IQ stream
 	•	structured reception.json output per pass
 	•	automatic skyplot and timechart rendering
 	•	SQLite-based reception database
@@ -36,17 +38,20 @@ Run the base installation script:
 
 bash scripts/install_base.sh
 
-Copy the example configuration and create the active local config:
+The script creates config/config.ini from the example. Adapt it to your station:
 
-cp config/config.example.ini config/config.ini
 nano config/config.ini
 
-Run the workflow manually once:
+Reboot once, then run the workflow manually once:
 
 python3 bin/update_tle.py
 python3 bin/predict_passes.py
 python3 bin/schedule_passes.py
 python3 bin/generate_refresh_units.py
+
+Optional: build the own programs for METEOR-M and select them in the [software] section of config.ini:
+
+make -C src
 
 Check active timers:
 
@@ -58,6 +63,7 @@ Hardware
 	•	Raspberry Pi 4 or Raspberry Pi 5
 	•	RTL-SDR compatible receiver
 	•	suitable antenna and RF setup for weather satellite reception
+	•	optional LNA with a 137 MHz filter, powered through the bias-T of the dongle
 
 Software
 	•	Raspberry Pi OS Lite 64-bit
@@ -68,6 +74,8 @@ Software
 	•	python3-numpy
 	•	python3-matplotlib
 	•	python3-pil
+	•	python3-scipy (only for iq_combine.py)
+	•	rtl-sdr
 	•	sqlite3
 	•	rclone
 	•	msmtp
@@ -98,6 +106,7 @@ satpi/
 │   ├── generate_refresh_units.py
 │   ├── import_to_db.py
 │   ├── init_reception_db.py
+│   ├── iq_combine.py
 │   ├── measure_noise_floor.py
 │   ├── optimize_gain.py
 │   ├── optimize_reception.py
@@ -112,7 +121,7 @@ satpi/
 │   ├── test_reception.py
 │   └── update_tle.py
 ├── lib/
-│   ├── data/
+│   ├── data/             map data
 │   ├── geo_map.py
 │   ├── iq_tee.py
 │   ├── log_setup.py
@@ -120,7 +129,8 @@ satpi/
 │   ├── pass_sampler.py
 │   ├── read_config.py
 │   ├── satpi_util.py
-│   └── sdr_lock.py
+│   ├── sdr_lock.py
+│   └── user_units.py
 ├── config/
 │   ├── config.ini
 │   └── config.example.ini
@@ -129,6 +139,7 @@ satpi/
 │   └── images/
 ├── logs/
 ├── results/
+│   ├── iq/
 │   ├── passes/
 │   ├── generated_units/
 │   ├── database/
@@ -136,11 +147,14 @@ satpi/
 │   └── tle/
 ├── scripts/
 │   ├── install_base.sh
-│   └── thin_noise_floor_db.py
-├── src/                  satpireceive and satpidecode (C++)
+│   ├── thin_noise_floor_db.py
+│   └── xcorr_pass.sh
+├── src/                  satpireceive and satpidecode (C++), compiled into bin/
 ├── systemd/
-│   ├── satpi-refresh.service
-│   └── satpi-refresh.timer
+│   ├── satpi-noise-corr.service
+│   ├── satpi-noise-corr.timer
+│   ├── satpi-refresh.service   (generated)
+│   └── satpi-refresh.timer     (generated)
 └── README.md
 
 Per-pass systemd units are generated into results/generated_units/ and linked into
@@ -158,11 +172,11 @@ Loads, parses, and validates the central config.ini file. It resolves relative p
 
 lib/sdr_lock.py
 
-System-wide advisory lock (flock on /run/lock/satpi-sdr.lock) for exclusive RTL-SDR access. receive_pass.py waits up to 90 s for it before starting SatDump; measure_noise_floor.py skips a measurement if the lock is held. The kernel releases the lock when the holding process exits, so no stale locks remain.
+System-wide advisory lock (flock on /run/lock/satpi-sdr.lock) for exclusive RTL-SDR access. receive_pass.py and optimize_gain.py wait up to 90 s for it before they use the dongle; measure_noise_floor.py skips a measurement if the lock is held. The kernel releases the lock when the holding process exits, so no stale locks remain.
 
 lib/pass_sampler.py
 
-Library used by receive_pass.py. Parses SatDump's live status lines (SNR, BER, Viterbi/Deframer state) and pairs each sample with azimuth/elevation computed from the TLE and QTH for that instant.
+Library used by receive_pass.py. Parses the live status lines of SatDump or satpidecode (SNR, BER, Viterbi/Deframer state) and pairs each sample with azimuth/elevation computed from the TLE and QTH for that instant.
 
 lib/parse_frequency.py
 
@@ -174,7 +188,19 @@ Library used by the bin scripts. Shared logging setup: one log format, stderr ou
 
 lib/satpi_util.py
 
-Library with small helpers shared by several bin scripts: locating config.ini, UTC timestamp formatting and satellite-name normalization.
+Library with small helpers shared by several bin scripts: locating config.ini, UTC timestamp formatting, satellite-name normalization and loading the DE421 ephemeris (from lib/data/de421.bsp if present, otherwise downloaded).
+
+lib/iq_tee.py
+
+Library used by receive_pass.py. Owns the dongle through rtl_sdr or satpireceive, passes the IQ stream on to the decoder and records it at the same time if [iq_recording] is enabled. Deletes old recordings.
+
+lib/user_units.py
+
+Library for the systemd user units: runs systemctl --user, checks lingering and finds system-wide units of older versions.
+
+lib/geo_map.py
+
+Library used by satpirender.py. Calculates the position of every pixel from the time stamps in the data and the TLE, and draws coastlines, borders and cities. The map data (Natural Earth, public domain) are in lib/data/map.npz.
 
 bin/update_tle.py
 
@@ -211,6 +237,10 @@ Renders finished images from the CADU file of a METEOR-M pass: single channels, 
 src/
 
 satpireceive (reads the RTL-SDR, writes raw IQ data) and satpidecode (METEOR-M LRPT decoder: IQ data to CADU frames and raw images), written in C++. Optional; build with make in src/ and select them in the [software] section of config.ini.
+
+bin/iq_combine.py
+
+Combines the IQ recordings of one pass from two stations: aligns them in time, frequency and phase and forms a two-antenna beam with a better signal-to-noise ratio. The result is decoded offline with SatDump. Needs python3-scipy.
 
 bin/plot_reception.py
 
@@ -252,7 +282,7 @@ Records a wideband RF spectrum with rtl_power over a user-specified frequency ra
 
 bin/test_reception.py
 
-Diagnostic tool that runs a short live SatDump capture with parameters (frequency, gain, sample rate, bandwidth, antenna, duration) taken from config.ini and overridable via CLI flags, for verifying hardware/antenna setup without going through the full pass pipeline.
+Diagnostic tool that runs a short live capture, always with SatDump, with parameters (frequency, gain, sample rate, bandwidth, antenna, duration) taken from config.ini and overridable via CLI flags, for verifying hardware/antenna setup without going through the full pass pipeline.
 
 bin/generate_refresh_units.py
 
@@ -268,11 +298,19 @@ Active local configuration file used by the satpi scripts on a running system. T
 
 scripts/install_base.sh
 
-Interactive base installation script for Raspberry Pi OS. It installs required packages, applies base operating system settings, prepares the directory structure, and builds the required SatDump binary.
+Interactive base installation script for Raspberry Pi OS. It installs required packages, applies base operating system settings, prepares the directory structure, creates config.ini and the reception database, and builds SatDump.
 
 scripts/thin_noise_floor_db.py
 
 One-off migration that converts an existing raw noise_floor.db into the time-averaged format (same as measure_noise_floor.py writes by default). Builds a new database next to the source and verifies it; the source is not modified.
+
+scripts/xcorr_pass.sh
+
+Runs the whole chain of iq_combine.py for one pass: waits for the recordings of the local and a second station (over SSH), combines and decodes them.
+
+systemd/satpi-noise-corr.service and satpi-noise-corr.timer
+
+Example units that measure the noise floor every 10 minutes. Not installed automatically; user, paths and gain have to be adapted.
 
 systemd/satpi-refresh.service
 
@@ -288,9 +326,9 @@ Contains the generated per-pass systemd service and timer files, created by sche
 
 Configuration
 
-Create the active configuration file from the example:
+The installation script creates the active configuration file. To create it by hand:
 
-cp config/config.example.ini config/config.ini
+cp -n config/config.example.ini config/config.ini
 nano config/config.ini
 
 Minimum required adjustments
@@ -310,9 +348,9 @@ Before running satpi, at minimum you should review and adapt these settings in c
 	•	python_bin if your Python path differs
 	•	[hardware]
 	•	source_id
-	•	gain
+	•	gain (measure it with optimize_gain.py; with an LNA it is usually lower)
 	•	sample_rate
-	•	bias_t
+	•	bias_t (only true with an LNA powered through the antenna cable: it puts 5 V on the cable. An LNA without power blocks the signal)
 	•	[satellite.*]
 	•	enabled
 	•	min_elevation_deg
@@ -331,6 +369,10 @@ Before running satpi, at minimum you should review and adapt these settings in c
 	•	antenna, SDR, feedline, host, and power-supply description fields should match your real setup
 
 Additional sections worth reviewing once the basic pipeline is running:
+	•	[software] — programs that receive and decode: rtl_sdr or satpireceive, satdump or satpidecode
+	•	[render] — images of satpirender, map layers, colors and text size
+	•	[iq_recording] — record the raw IQ stream, how long to keep it
+	•	[loxone] — optional solar and brightness values from a Loxone Miniserver for the noise measurements
 	•	[decode] / [database] / [plots] — toggle the post_processing.py steps independently
 	•	[processing_thresholds] — scoring thresholds used by analyze_reception.py
 	•	[optimize_reception] — geometry tolerances and weighting used by optimize_reception.py
@@ -342,7 +384,6 @@ If you only want the basic reception pipeline first, the most important items ar
 	•	paths
 	•	hardware
 	•	satellite definitions
-	•	systemd service user
 
 Path handling
 
@@ -442,17 +483,22 @@ Import all reception JSON files into SQLite:
 
 python3 bin/import_to_db.py --all
 
-Create a combined skyplot from all recorded passes:
-
-python3 bin/plot_reception.py
-
-Create a combined skyplot for a specific satellite:
-
-python3 bin/plot_reception.py --satellite "METEOR-M2 4"
-
 Create plots for one specific pass:
 
-python3 bin/plot_reception.py --pass-id "2026-04-10_16-07-30_METEOR-M2_4"
+python3 bin/plot_reception.py --pass-id "2026-04-10_16-07-30_METEOR-M2-4"
+
+Create one combined skyplot of several passes:
+
+python3 bin/plot_reception.py --pass-id-list "PASS_ID_1" --pass-id-list "PASS_ID_2" --output group.png
+
+Find the best gain during a pass (the pass is not received normally):
+
+python3 bin/optimize_gain.py --list
+python3 bin/optimize_gain.py --pass-id "PASS_ID" --schedule
+
+Render the images of a pass again:
+
+python3 bin/satpirender.py --input results/passes/PASS_ID/meteor_m2-x_lrpt.cadu --output-dir ~/images --config config/config.ini
 
 Run reception optimizer manually:
 
@@ -468,7 +514,7 @@ python3 bin/analyze_reception.py --last 1
 
 Reprocess a pass manually (e.g. after a failed post-processing step):
 
-python3 bin/post_processing.py --pass-id "2026-04-10_16-07-30_METEOR-M2_4" --decode --db --plots
+python3 bin/post_processing.py --pass-id "2026-04-10_16-07-30_METEOR-M2-4" --decode --db --plots
 
 Run a single noise floor measurement:
 
@@ -484,7 +530,7 @@ python3 bin/broadband_spectrum.py --fmin 80MHz --fmax 180MHz
 
 Smoke-test the full per-pass chain in about a minute:
 
-python3 bin/receive_orchestrator.py --pass-id "2026-04-10_16-07-30_METEOR-M2_4" --testmode
+python3 bin/receive_orchestrator.py --pass-id "2026-04-10_16-07-30_METEOR-M2-4" --testmode
 
 Test live reception with the hardware directly:
 
@@ -501,12 +547,13 @@ results/passes/
 
 Each pass gets its own directory, for example:
 
-results/passes/2026-04-10_16-07-30_METEOR-M2_4/
+results/passes/2026-04-10_16-07-30_METEOR-M2-4/
 
 A pass directory may contain:
 	•	reception.json
 	•	<pipeline>.cadu (raw CADU stream)
-	•	receive_pass.log, satdump_live.log or satpidecode_live.log, post_processing.log
+	•	receive_pass.log, satdump_live.log or satpidecode_live.log, rtl_sdr.log or satpireceive.log, decode.log, satpirender.log, post_processing.log
+	•	satpidecode/ (raw images and reception.csv, only with satpidecode)
 	•	satpirender/ (rendered images, *_map.png with the map)
 	•	<pass_id>_skyplot.png, <pass_id>_snr.png, <pass_id>_states.png
 	•	decoded image products
@@ -520,8 +567,15 @@ Prediction and planning artifacts are written to:
 
 results/passes/
 
-This directory is intended only for planning-related files such as:
-	•	passes.json
+The file with the predicted passes is passes.json, next to the directories of the recorded passes.
+
+IQ recordings
+
+If [iq_recording] is enabled, the raw IQ stream of every pass is stored in:
+
+results/iq/
+
+One pass needs about 5 GB at 2.4 MS/s. Recordings older than keep_days are deleted, and nothing is recorded when less than min_free_gb is free. Recordings of optimize_gain.py are stored here too. Only files directly in this directory are deleted, subdirectories are left alone.
 
 Database
 
@@ -535,14 +589,12 @@ results/database/noise_floor.db
 
 Reports and combined plots
 
-Combined plots and reports are written to:
+Reports are written to:
 
 results/reports/
 
-Typical examples:
-	•	skyplot_METEOR-M2_4.png
-	•	skyplot_METEOR-M2_4_and_others.png
-	•	skyplot_filtered.png
+optimize_gain.py stores the result of every measurement there:
+	•	<pass_id>_gain-sweep.json
 
 Optimization output
 
@@ -597,23 +649,7 @@ for exactly that pass.
 
 Combined mode
 
-If --pass-id is not given, the script creates one combined skyplot across all passes matching the selected filters.
-
-Filtering supports:
-	•	--satellite
-	•	reception setup fields such as:
-	•	--antenna-type
-	•	--antenna-location
-	•	--antenna-orientation
-	•	--lna
-	•	--rf-filter
-	•	--feedline
-	•	--sdr
-	•	--raspberry-pi
-	•	--power-supply
-	•	--additional-info
-
-Repeated use of the same filter option works as OR within that parameter. Different parameters are combined as AND.
+With --pass-id-list (repeat it for every pass) and --output, the script creates one combined skyplot of the listed passes and no timelines. --highlight-pass-id draws one of them as a thick blue line.
 
 Upload and notifications
 
@@ -622,15 +658,43 @@ If enabled in config.ini, satpi can:
 	•	create a share link
 	•	send a notification email via msmtp
 
+Upgrading
+
+cd ~/satpi
+git pull
+make -C src
+python3 bin/generate_refresh_units.py
+
+	•	make is only needed for satpireceive and satpidecode. Run it after every update that changes src/
+	•	generate_refresh_units.py moves the timers of older versions (system-wide units) into the user's systemd; it asks for sudo once if there are any
+	•	compare config/config.ini with config/config.example.ini: new sections are optional, without them everything works as before
+	•	a local copy of de421.bsp belongs in lib/data/ (previously in the base directory)
+	•	[systemd] service_user is no longer used and can be removed
+
 Documentation
 
 Installation guide:
 
 docs/INSTALL.md
 
+satpireceive, satpidecode, satpirender and optimize_gain in detail:
+
+src/README.md
+
 Version
 
-Current documented release: v1.4.0
+Latest release: v1.4.1. The main branch is newer.
+
+New since v1.4.1:
+	•	own programs for METEOR-M: satpireceive (reads the dongle), satpidecode (LRPT decoder), satpirender (images with map)
+	•	[software] in config.ini selects the reception programs; the default is still rtl_sdr and SatDump
+	•	optimize_gain.py finds the best gain and bias-T setting during a pass
+	•	optional recording of the raw IQ stream of every pass
+	•	iq_combine.py combines the recordings of two stations
+	•	pass and refresh timers are systemd user units, no sudo rule needed any more
+	•	schedule_passes.py only changes the units that have to change
+	•	system-wide lock for the RTL-SDR, so that two programs never use it at the same time
+	•	Celestrak is the only TLE source, N2YO support was removed
 
 Highlights of v1.4.0:
 	•	Celestrak GP JSON support (tle_format = GP_JSON) — no API key required

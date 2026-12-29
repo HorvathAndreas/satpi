@@ -18,7 +18,10 @@ Wi-Fi, and SSH for a headless setup
 - an internet connection
 - an RTL-SDR compatible USB receiver
 - an antenna suitable for weather satellite reception (a QFH antenna gives the best results; a V-dipole works fine for testing)
-- optionally an LNA and Bias-T — with the Raspberry Pi installed close to the antenna in a weatherproof box, short coax cables often make an LNA unnecessary
+- optionally an LNA with a 137 MHz filter, powered through the bias-T of the RTL-SDR. satpi works without one, especially with a
+  short cable between antenna and receiver. It can still help: at the author's station (2 m cable) the signal-to-noise ratio
+  at night was 2 to 4 dB better with an LNA, compared over one pass each. It does not help against noise that the antenna
+  itself picks up, e.g. from solar inverters during the day
 
 ## 2. Download Raspberry Pi Imager
 
@@ -99,24 +102,51 @@ Or as a single copy-paste line:
 sudo apt update && sudo apt install -y git && git clone https://github.com/HorvathAndreas/satpi.git
 ```
 
-Then run the base installer:
+Then run the base installer. It builds SatDump at the end, which takes a while. Use `tmux`, so that the build continues
+if the SSH connection drops:
 
 ```bash
+sudo apt install -y tmux
+tmux
 cd ~/satpi
 scripts/install_base.sh
 ```
 
+If the connection drops, log in again and continue with `tmux attach`.
+
+If a blue dialog *Configuring msmtp* appears, choose **No** for AppArmor support.
+
+Reboot when the installer has finished:
+
+```bash
+sudo reboot
+```
+
 ## 8. Configure satpi
 
-Copy the example configuration and open it for editing:
+The installer has created `config/config.ini` from the example. Open it for editing:
 
 ```bash
 cd ~/satpi
-cp config/config.example.ini config/config.ini
 nano config/config.ini
 ```
 
 Save and exit nano with `Ctrl+O`, `Enter`, `Ctrl+X`.
+
+Adapt at least these settings:
+
+| Section | Settings |
+|---|---|
+| `[station]` | `name`, `timezone` |
+| `[qth]` | `latitude`, `longitude`, `altitude_m` of your antenna |
+| `[hardware]` | `source_id` (serial number of the dongle, shown by `rtl_test -t`), `gain`, `bias_t` |
+| `[copytarget]` | rclone remote and directory, or `enabled = false` |
+| `[notify]` | `mail_to`, or `enabled = false` |
+| `[reception_setup]` | description of your antenna, cable, LNA and receiver |
+
+> **Bias-T:** `bias_t = true` puts 5 V on the antenna cable. Only use it with an LNA that is powered through the cable;
+> many antennas are a short circuit for direct current. An LNA without power blocks the signal, so with such an LNA
+> `bias_t` has to be `true`.
 
 ### TLE data source
 
@@ -144,12 +174,38 @@ If the command times out, your IP is blocked by Celestrak.
 You can request unblocking by e-mail: **TS.Kelso@celestrak.org**
 (mention that it is a residential satellite reception system, not a scraper).
 
----
+### Upload and e-mail (optional)
 
 Configure rclone for cloud-storage upload:
 
 ```bash
 rclone config
+```
+
+Create the mail configuration for msmtp:
+
+```bash
+nano ~/.msmtprc
+chmod 600 ~/.msmtprc
+```
+
+Example for Gmail (use an app password, not your normal password):
+
+```
+defaults
+auth           on
+tls            on
+tls_trust_file /etc/ssl/certs/ca-certificates.crt
+logfile        ~/.msmtp.log
+
+account gmail
+host smtp.gmail.com
+port 587
+from YOUR_GMAIL_ADDRESS
+user YOUR_GMAIL_ADDRESS
+password YOUR_APP_PASSWORD
+
+account default : gmail
 ```
 
 Send a test mail to confirm that msmtp is working
@@ -159,9 +215,31 @@ Send a test mail to confirm that msmtp is working
 printf "Subject: satpi test\n\nTest mail.\n" | /usr/bin/msmtp you@example.com
 ```
 
+### Own programs for METEOR-M (optional)
+
+By default satpi receives and decodes with `rtl_sdr` and SatDump. For the METEOR-M satellites it also has its own
+programs, `satpireceive` and `satpidecode`. They have to be compiled on the Raspberry Pi:
+
+```bash
+make -C src
+```
+
+Then select them in `config/config.ini`:
+
+```ini
+[software]
+receiver = satpireceive
+decoder = satpidecode
+```
+
+There is no fallback: if a selected program is missing, the pass fails. SatDump is still needed, it renders its images
+after the pass. The additional images of `satpirender` (section `[render]`) work with both. Details:
+[src/README.md](../src/README.md).
+
 ## 9. Run the initial pipeline
 
 ```bash
+cd ~/satpi
 python3 bin/update_tle.py
 python3 bin/predict_passes.py
 python3 bin/schedule_passes.py
@@ -187,8 +265,39 @@ You should see one timer per upcoming pass.
 
 ## 11. Wait for results
 
-Once everything is running, reception results will arrive in your mailbox
-with links to the decoded weather images. Have fun!
+The results of every pass are in `results/passes/`. If upload and e-mail are configured, they also arrive in your mailbox
+with a link to the decoded weather images. Have fun!
+
+## 12. Find the best gain (optional)
+
+The best gain depends on antenna, cable, LNA and local noise. satpi can measure it during a pass:
+
+```bash
+make -C src                                               # once, if not done in step 8
+python3 bin/optimize_gain.py --list                       # coming passes
+python3 bin/optimize_gain.py --pass-id PASS_ID --schedule # starts by itself before the pass
+```
+
+This pass is not received normally. The result is in `logs/satpi-gain-sweep-*.log`; enter the recommended gain in
+`config/config.ini`. With an LNA, also measure low gains and switch on the bias-T:
+
+```bash
+python3 bin/optimize_gain.py --pass-id PASS_ID --schedule --bias-t on --gains 8.7,15.7,20.7,28.0,33.8,38.6,43.4
+```
+
+Choose a pass at night, high above the horizon. Repeat the measurement when you change the antenna, cable or LNA.
+A restart of the Raspberry Pi deletes a scheduled measurement.
+
+## 13. Update satpi
+
+```bash
+cd ~/satpi
+git pull
+make -C src                             # only if you use satpireceive or satpidecode
+python3 bin/generate_refresh_units.py
+```
+
+New settings are in `config/config.example.ini`. They are optional: without them everything works as before.
 
 ---
 
