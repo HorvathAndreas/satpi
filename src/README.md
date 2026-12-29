@@ -76,7 +76,7 @@ satpidecode takes the sample rate from the `.json` file next to the recording; w
     color_capitals = ff3b30
     color_metropolises = ffffff
     color_text = ffffff
-    text_size = 40
+    text_size = 25
 
 There is no fallback to other programs: if one is missing or does not start, the pass fails.
 
