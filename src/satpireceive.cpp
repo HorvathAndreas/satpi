@@ -25,7 +25,7 @@
 
 #include "units.hpp"
 
-static constexpr const char *kVersion = "1.3.0";
+static constexpr const char *kVersion = "1.4.0";
 using Clock = std::chrono::steady_clock;
 static constexpr uint32_t kBlock = 16 * 16384;          // like rtl_sdr
 static constexpr size_t kMaxQueue = 128u << 20;         // reserve while the output is stuck (~27 s at 2.4 MS/s)
@@ -46,6 +46,10 @@ static void usage() {
         "Optional\n"
         "  --duration S       stop after S seconds, otherwise on Ctrl-C or SIGTERM\n"
         "  --bias-t           switch on the 5 V supply while the program is running\n"
+        "  --gain-sweep LIST  instead of --gain: change between these gains while recording,\n"
+        "                     e.g. 28.0,33.8,43.4 or all. FILE.json says which gain was used when\n"
+        "  --bias-t-sweep     with --gain-sweep: use every gain without and with the 5 V supply\n"
+        "  --step-time S      with --gain-sweep: seconds per step, 0.5 to 60 (default: 1)\n"
         "  --stdout           write the stream to stdout (as well)\n"
         "  --list             show the connected dongles and their gain steps\n"
         "  --list-gains       show only the valid gains of --device, one per line\n"
@@ -102,6 +106,23 @@ static int listGains(const std::string &device) {
     return 0;
 }
 
+// One setting of a sweep, and the place in the recording where it began
+struct Setting { int gain; bool bias; };                // gain in tenths of a dB
+struct Step { uint64_t sample; Setting setting; };
+
+static bool parseGains(const std::string &text, std::vector<double> &gains) {
+    size_t at = 0;
+    while (at <= text.size()) {
+        const size_t end = std::min(text.find(',', at), text.size());
+        const std::string one = text.substr(at, end - at);
+        char *e; const double v = strtod(one.c_str(), &e);
+        while (*e == ' ') e++;
+        if (e == one.c_str() || *e) return false;
+        gains.push_back(v); at = end + 1;
+    }
+    return true;
+}
+
 struct Shared {
     std::mutex m; std::condition_variable cv;
     std::deque<std::vector<uint8_t>> q;
@@ -132,9 +153,10 @@ static bool writeAll(int fd, const uint8_t *p, size_t n) {
 
 int main(int argc, char **argv) {
     double freq = -1, rate = -1, gain = -1, seconds = 0; bool bias = false, tee = false, gainsOnly = false;
-    std::string device, out;
-    enum { FREQ = 1, RATE, GAIN, DEVICE, OUTPUT, DURATION, BIAS, STDOUT, LIST, GAINS, VERSION, HELP };
-    static const option lo[] = {{"frequency", 1, 0, FREQ}, {"sample-rate", 1, 0, RATE}, {"gain", 1, 0, GAIN}, {"device", 1, 0, DEVICE}, {"output", 1, 0, OUTPUT}, {"duration", 1, 0, DURATION}, {"bias-t", 0, 0, BIAS}, {"stdout", 0, 0, STDOUT}, {"list", 0, 0, LIST}, {"list-gains", 0, 0, GAINS}, {"version", 0, 0, VERSION}, {"help", 0, 0, HELP}, {0, 0, 0, 0}};
+    double stepTime = 1; bool biasSweep = false, stepTimeSet = false;
+    std::string device, out, sweep;
+    enum { FREQ = 1, RATE, GAIN, DEVICE, OUTPUT, DURATION, BIAS, STDOUT, LIST, GAINS, SWEEP, BIASSWEEP, STEPTIME, VERSION, HELP };
+    static const option lo[] = {{"frequency", 1, 0, FREQ}, {"sample-rate", 1, 0, RATE}, {"gain", 1, 0, GAIN}, {"device", 1, 0, DEVICE}, {"output", 1, 0, OUTPUT}, {"duration", 1, 0, DURATION}, {"bias-t", 0, 0, BIAS}, {"stdout", 0, 0, STDOUT}, {"list", 0, 0, LIST}, {"list-gains", 0, 0, GAINS}, {"gain-sweep", 1, 0, SWEEP}, {"bias-t-sweep", 0, 0, BIASSWEEP}, {"step-time", 1, 0, STEPTIME}, {"version", 0, 0, VERSION}, {"help", 0, 0, HELP}, {0, 0, 0, 0}};
     auto num = [](const char *s) { char *e; const double v = strtod(s, &e); if (e == s || *e) { fprintf(stderr, "Error: '%s' is not a number\n", s); exit(1); } return v; };
     for (int c; (c = getopt_long(argc, argv, "", lo, nullptr)) != -1;) switch (c) {
         case FREQ: if (!parseFrequency(optarg, freq)) return fail(std::string("cannot read frequency '") + optarg + "'. Examples: 137900000, 137.9MHz, \"137.9 MHz\" (units Hz, kHz, MHz, GHz)"); break;
@@ -147,6 +169,9 @@ int main(int argc, char **argv) {
         case STDOUT: tee = true; break;
         case LIST: return listDevices();
         case GAINS: gainsOnly = true; break;
+        case SWEEP: sweep = optarg; if (sweep.empty()) return fail("--gain-sweep needs gains, e.g. 28.0,33.8,43.4 or all"); break;
+        case BIASSWEEP: biasSweep = true; break;
+        case STEPTIME: stepTime = num(optarg); stepTimeSet = true; if (!(stepTime >= 0.5 && stepTime <= 60)) return fail("--step-time must be from 0.5 to 60 seconds"); break;
         case VERSION: printf("satpireceive %s\n", kVersion); return 0;
         case HELP: usage(); return 0;
         default: return 1;
@@ -156,10 +181,14 @@ int main(int argc, char **argv) {
     std::string missing;
     if (freq < 0) missing += " --frequency";
     if (rate < 0) missing += " --sample-rate";
-    if (gain == -1) missing += " --gain";
+    if (gain == -1 && sweep.empty()) missing += " --gain";
     if (device.empty()) missing += " --device";
     if (out.empty() && !tee) missing += " --output";
     if (!missing.empty()) return fail("missing:" + missing + " (see --help)");
+    if (gain != -1 && !sweep.empty()) return fail("use either --gain or --gain-sweep");
+    if (sweep.empty() && (biasSweep || stepTimeSet)) return fail(std::string(biasSweep ? "--bias-t-sweep" : "--step-time") + " needs --gain-sweep");
+    if (bias && biasSweep) return fail("use either --bias-t or --bias-t-sweep");
+    if (!sweep.empty() && out.empty()) return fail("--gain-sweep needs --output, the steps are written to FILE.json");
     if (freq < 500e3 || freq > 1766e6) {
         char b[200]; snprintf(b, sizeof b, "frequency %.10g Hz is outside of 500 kHz to 1766 MHz.%s", freq, freq < 1e5 ? " Is the unit missing, e.g. MHz?" : "");
         return fail(b);
@@ -183,17 +212,30 @@ int main(int argc, char **argv) {
     struct Closer { rtlsdr_dev_t *d; bool bias = false; ~Closer() { if (bias) rtlsdr_set_bias_tee(d, 0); rtlsdr_close(d); } } closer{dev};
     if (rtlsdr_set_sample_rate(dev, (uint32_t)rate) < 0) return fail("cannot set the sample rate");
     if (rtlsdr_set_center_freq(dev, (uint32_t)std::lround(freq)) < 0) return fail("cannot set the frequency");
+    std::vector<Setting> settings;                       // more than one only in a sweep
     {
         std::vector<int> g(std::max(0, rtlsdr_get_tuner_gains(dev, nullptr)));
         if (g.empty() || rtlsdr_get_tuner_gains(dev, g.data()) <= 0) return fail("cannot read the gain steps");
-        const int want = (int)std::lround(gain * 10);
-        if (std::fabs(gain * 10 - want) > 0.01 || std::find(g.begin(), g.end(), want) == g.end()) {
-            std::string l; char b[16];
-            for (int v : g) { snprintf(b, sizeof b, " %.1f", v / 10.0); l += b; }
-            snprintf(b, sizeof b, "%g", gain);
-            return fail(std::string("the dongle has no gain step of ") + b + " dB. Valid:" + l);
+        std::vector<double> wanted;
+        if (sweep.empty()) wanted.push_back(gain);
+        else if (sweep == "all") for (int v : g) wanted.push_back(v / 10.0);
+        else if (!parseGains(sweep, wanted)) return fail("cannot read '" + sweep + "'. Example: --gain-sweep 28.0,33.8,43.4");
+        std::vector<int> steps;
+        for (double w : wanted) {
+            const int t = (int)std::lround(w * 10);
+            if (std::fabs(w * 10 - t) > 0.01 || std::find(g.begin(), g.end(), t) == g.end()) {
+                std::string l; char b[16];
+                for (int v : g) { snprintf(b, sizeof b, " %.1f", v / 10.0); l += b; }
+                snprintf(b, sizeof b, "%g", w);
+                return fail(std::string("the dongle has no gain step of ") + b + " dB. Valid:" + l);
+            }
+            if (std::find(steps.begin(), steps.end(), t) != steps.end()) { char b[16]; snprintf(b, sizeof b, "%.1f", w); return fail(std::string("gain ") + b + " is given twice"); }
+            steps.push_back(t);
         }
-        if (rtlsdr_set_tuner_gain_mode(dev, 1) < 0 || rtlsdr_set_tuner_gain(dev, want) < 0) return fail("cannot set the gain");
+        // The supply changes only twice per round: an amplifier needs a moment after switching
+        for (int on = 0; on <= (biasSweep ? 1 : 0); on++) for (int t : steps) settings.push_back({t, biasSweep ? on == 1 : bias});
+        if (!sweep.empty() && settings.size() < 2) return fail("--gain-sweep needs at least two settings");
+        if (rtlsdr_set_tuner_gain_mode(dev, 1) < 0 || rtlsdr_set_tuner_gain(dev, settings[0].gain) < 0) return fail("cannot set the gain");
     }
     rtlsdr_set_agc_mode(dev, 0);
     if (bias) { if (rtlsdr_set_bias_tee(dev, 1) < 0) return fail("cannot switch on the bias-T"); closer.bias = true; }
@@ -201,13 +243,42 @@ int main(int argc, char **argv) {
 
     int fd = -1;
     if (!out.empty() && (fd = open(out.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644)) < 0) return fail(out + ": " + strerror(errno));
-    fprintf(stderr, "satpireceive: %.4f MHz, %.0f S/s, %.1f dB%s\n", rtlsdr_get_center_freq(dev) / 1e6, (double)rtlsdr_get_sample_rate(dev), gain, bias ? ", bias-T on" : "");
+    char setup[96];
+    if (sweep.empty()) snprintf(setup, sizeof setup, "%.1f dB%s", gain, bias ? ", bias-T on" : "");
+    else snprintf(setup, sizeof setup, "sweep of %zu settings, %g s each%s", settings.size(), stepTime, biasSweep ? ", bias-T off and on" : bias ? ", bias-T on" : "");
+    fprintf(stderr, "satpireceive: %.4f MHz, %.0f S/s, %s\n", rtlsdr_get_center_freq(dev) / 1e6, (double)rtlsdr_get_sample_rate(dev), setup);
     const double realRate = rtlsdr_get_sample_rate(dev) ? rtlsdr_get_sample_rate(dev) : rate;
 
     Shared s;
     std::thread th([&] {
         const int r = rtlsdr_read_async(dev, onData, &s, 15, kBlock);
         std::lock_guard<std::mutex> l(s.m); s.ended = true; s.rc = r; s.cv.notify_all();
+    });
+    // Sweep: changes the settings while the stream keeps running
+    std::vector<Step> steps; std::atomic<bool> sweepEnd{false}; std::string sweepError;
+    std::thread sweeper;
+    if (!sweep.empty()) sweeper = std::thread([&] {
+        while (!sweepEnd) {                              // starts with the first data
+            { std::lock_guard<std::mutex> l(s.m); if (s.bytes) break; }
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        steps.push_back({0, settings[0]});
+        auto next = Clock::now(); Setting now = settings[0];
+        for (size_t i = 1; !sweepEnd; i++) {
+            next += std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(stepTime));
+            while (!sweepEnd && Clock::now() < next) std::this_thread::sleep_for(std::min<Clock::duration>(std::chrono::milliseconds(50), std::max<Clock::duration>(next - Clock::now(), Clock::duration(0))));
+            if (sweepEnd) break;
+            const Setting want = settings[i % settings.size()];
+            if (want.bias && !now.bias) closer.bias = true;     // off again at the end, whatever happens
+            if ((want.gain != now.gain && rtlsdr_set_tuner_gain(dev, want.gain) < 0) || (want.bias != now.bias && rtlsdr_set_bias_tee(dev, want.bias) < 0)) {
+                sweepError = "cannot change the setting during the sweep"; g_stop = true; break;
+            }
+            now = want;
+            // Samples received so far, plus those since the last block
+            std::lock_guard<std::mutex> l(s.m);
+            const double since = std::min(std::chrono::duration<double>(Clock::now() - s.last).count(), 1.0);
+            steps.push_back({s.bytes / 2 + (uint64_t)(since * realRate), now});
+        }
     });
     const uint64_t limit = seconds > 0 ? (uint64_t)(seconds * rate) * 2 : 0;
     uint64_t written = 0, inFile = 0; std::string error, fileError;
@@ -236,6 +307,9 @@ int main(int argc, char **argv) {
         }
         written += b.size();
     }
+    sweepEnd = true;
+    if (sweeper.joinable()) sweeper.join();
+    if (!sweepError.empty()) error = sweepError;
     {
         // Cancel repeatedly: the first call may come before the read loop has started
         std::unique_lock<std::mutex> l(s.m);
@@ -253,10 +327,19 @@ int main(int argc, char **argv) {
         FILE *j = fopen(jp.c_str(), "w");
         if (!j) { if (error.empty()) error = jp + ": " + strerror(errno); }
         else {
-            fprintf(j, "{\n  \"iq_file\": %s,\n  \"format\": \"cu8\",\n  \"bytes_per_sample\": 2,\n  \"sample_rate\": %.0f,\n  \"frequency_hz\": %.0f,\n  \"gain\": %.1f,\n  \"device\": %s,\n  \"bias_t\": %s,\n  \"receiver\": \"satpireceive\",\n  \"receiver_version\": \"%s\",\n"
-                       "  \"size_bytes\": %llu,\n  \"samples\": %llu,\n  \"first_chunk_utc\": \"%s\",\n  \"last_chunk_utc\": \"%s\",\n  \"block_bytes\": %u,\n  \"bytes_not_written_to_file\": %llu,\n  \"samples_missing_estimate\": %.0f,\n  \"write_error\": %s\n}\n",
-                    quoted(out).c_str(), rate, freq, gain, quoted(device).c_str(), bias ? "true" : "false", kVersion, (unsigned long long)inFile, (unsigned long long)inFile / 2, iso(s.firstUtc).c_str(), iso(s.lastUtc).c_str(), kBlock,
+            char gainText[16] = "null";                  // null: see "sweep"
+            if (sweep.empty()) snprintf(gainText, sizeof gainText, "%.1f", gain);
+            fprintf(j, "{\n  \"iq_file\": %s,\n  \"format\": \"cu8\",\n  \"bytes_per_sample\": 2,\n  \"sample_rate\": %.0f,\n  \"frequency_hz\": %.0f,\n  \"gain\": %s,\n  \"device\": %s,\n  \"bias_t\": %s,\n  \"receiver\": \"satpireceive\",\n  \"receiver_version\": \"%s\",\n"
+                       "  \"size_bytes\": %llu,\n  \"samples\": %llu,\n  \"first_chunk_utc\": \"%s\",\n  \"last_chunk_utc\": \"%s\",\n  \"block_bytes\": %u,\n  \"bytes_not_written_to_file\": %llu,\n  \"samples_missing_estimate\": %.0f,\n  \"write_error\": %s",
+                    quoted(out).c_str(), rate, freq, gainText, quoted(device).c_str(), biasSweep ? "null" : bias ? "true" : "false", kVersion, (unsigned long long)inFile, (unsigned long long)inFile / 2, iso(s.firstUtc).c_str(), iso(s.lastUtc).c_str(), kBlock,
                     (unsigned long long)s.dropped, lost, fileError.empty() ? "null" : quoted(fileError).c_str());
+            if (!sweep.empty()) {
+                fprintf(j, ",\n  \"sweep\": {\n    \"step_seconds\": %g,\n    \"steps\": [", stepTime);
+                const char *sep = "";
+                for (const Step &t : steps) if (t.sample < inFile / 2) { fprintf(j, "%s\n      {\"sample\": %llu, \"gain\": %.1f, \"bias_t\": %s}", sep, (unsigned long long)t.sample, t.setting.gain / 10.0, t.setting.bias ? "true" : "false"); sep = ","; }
+                fputs("\n    ]\n  }", j);
+            }
+            fputs("\n}\n", j);
             if (fclose(j) && error.empty()) error = jp + ": " + strerror(errno);
         }
     }

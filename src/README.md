@@ -10,7 +10,7 @@ Three separate programs for satpi:
 
 ## Build
 
-    sudo apt install build-essential pkg-config librtlsdr-dev libpng-dev python3-numpy python3-pil python3-skyfield
+    sudo apt install build-essential pkg-config librtlsdr-dev libpng-dev
     cd ~/satpi/src
     make
 
@@ -35,6 +35,25 @@ Render finished images from the CADU file:
 Record and decode at the same time:
 
     bin/satpireceive ... --output pass.cu8 --stdout | bin/satpidecode --input - --sample-rate 2.4MHz --output-dir images
+
+Change between gains while recording (`--bias-t-sweep` also switches the 5 V supply off and on); the `.json` file
+says which setting was used from which sample:
+
+    bin/satpireceive --frequency 137.9MHz --sample-rate 2.4MHz --device 00000001 --gain-sweep 28.0,38.6,43.4 --step-time 1 --duration 900 --output sweep.cu8
+
+`bin/optimize_gain.py` uses this to find the gain with the best SNR during one pass. The pass is not received
+normally. Measure day and night separately, the noise is different:
+
+    bin/optimize_gain.py --list                                # coming passes
+    bin/optimize_gain.py --pass-id ID --schedule               # starts by itself before the pass
+    bin/optimize_gain.py --pass-id ID --gains 28.0,38.6,43.4 --bias-t both
+    bin/optimize_gain.py --input results/iq/..._gain-sweep.cu8 # evaluate again
+
+With an amplifier at the antenna, also try low gains (e.g. 8.7,15.7,20.7,28.0): the default list may overload the
+dongle. An amplifier without supply blocks the signal, "bias-T off" is not the same as "without amplifier".
+
+`--bias-t` is `off`, `on` or `both`. It puts 5 V on the antenna cable: only use it with an amplifier or antenna
+that is made for it.
 
 satpidecode takes the sample rate from the `.json` file next to the recording; without that file it needs
 `--sample-rate`. `--help` shows all options. Ctrl-C stops cleanly.

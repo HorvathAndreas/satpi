@@ -99,6 +99,7 @@ satpi/
 │   ├── import_to_db.py
 │   ├── init_reception_db.py
 │   ├── measure_noise_floor.py
+│   ├── optimize_gain.py
 │   ├── optimize_reception.py
 │   ├── plot_reception.py
 │   ├── post_processing.py
@@ -198,6 +199,10 @@ Captures one scheduled pass. Prepares the pass-specific output directory, starts
 bin/post_processing.py
 
 Runs the configurable post-capture chain for one or more passes: offline SatDump decode of the CADU stream, image rendering (satpirender.py), SQLite import (import_to_db.py), plot rendering (plot_reception.py), rclone copy, and email notification. Each step can be forced on/off via --decode/--render/--copy/--notify/--db/--plots, independent of the config.ini defaults. Accepts --pass-id, --reception-json, --pass-output-dir, or --last N to select passes, and --force-decode to redo decoding even if output already exists. Logs to post_processing.log inside the pass directory.
+
+bin/optimize_gain.py
+
+Finds the gain (and bias-T setting) with the best SNR. During one pass satpireceive changes between the settings every second, so all of them are compared at nearly the same satellite position. Can wait for a pass or schedule itself (--schedule). See src/README.md.
 
 bin/satpirender.py
 
