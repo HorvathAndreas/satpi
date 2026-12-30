@@ -1,12 +1,13 @@
-# satpireceive, satpidecode and satpirender
+# satpireceive, satpidecode, satpirender and satpimerge
 
-Three separate programs for satpi:
+Four separate programs for satpi:
 
 - **satpireceive** reads the RTL-SDR and writes the raw IQ data (`.cu8`, same format as `rtl_sdr`).
 - **satpidecode** turns IQ data of METEOR-M N2-3 / N2-4 (LRPT 72k) into CADU frames and raw images.
   It never touches the dongle.
 - **satpirender.py** renders finished images from the CADU file. It is a Python script in `bin/` and does not
   have to be compiled.
+- **satpimerge.py** fills the gaps of a pass with the packets of a second station (optional, also Python).
 
 ## Build
 
@@ -77,6 +78,13 @@ satpidecode takes the sample rate from the `.json` file next to the recording; w
     color_metropolises = ffffff
     color_text = ffffff
     text_size = 25
+
+    [decode]
+    enabled = false                ; no additional images by SatDump (MSU-MR/)
+
+    [merge]
+    enabled = true                 ; fill gaps from a second station, see below
+    partner_host = satpi7.local
 
 There is no fallback to other programs: if one is missing or does not start, the pass fails.
 

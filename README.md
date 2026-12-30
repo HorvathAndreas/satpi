@@ -93,7 +93,7 @@ Runs the per-pass chain triggered by the generated timer: starts receive_pass.py
 	5.	receive_pass.py
 Starts SatDump (or satpireceive and satpidecode, see [software] in config.ini) for the pass window and records structured reception data (SNR, BER, sync state, azimuth/elevation samples) into reception.json alongside the raw CADU stream.
 	6.	post_processing.py
-Decodes the CADU stream via SatDump, renders images with satpirender, imports pass metrics into SQLite, renders plots, copies output, and optionally sends a notification email.
+Decodes the CADU stream via SatDump, renders images with satpirender, fills gaps with the packets of a second station, imports pass metrics into SQLite, renders plots, copies output, and optionally sends a notification email.
 	7.	generate_refresh_units.py
 Creates the higher-level refresh service and timer that periodically updates the overall planning state of the system.
 
@@ -507,6 +507,10 @@ Render the images of a pass again:
 
 python3 bin/satpirender.py --input results/passes/PASS_ID/meteor_m2-x_lrpt.cadu --output-dir ~/images --config config/config.ini
 
+Fill the gaps of a pass from the second station again:
+
+python3 bin/post_processing.py --pass-id "PASS_ID" --merge --decode false --render false --db false --plots false --copy false --notify false
+
 Run reception optimizer manually:
 
 python3 bin/optimize_reception.py --config config/config.ini
@@ -685,7 +689,7 @@ Installation guide:
 
 docs/INSTALL.md
 
-satpireceive, satpidecode, satpirender and optimize_gain in detail:
+satpireceive, satpidecode, satpirender, satpimerge and optimize_gain in detail:
 
 src/README.md
 
@@ -697,6 +701,7 @@ New since v1.4.1:
 	•	own programs for METEOR-M: satpireceive (reads the dongle), satpidecode (LRPT decoder), satpirender (images with map)
 	•	[software] in config.ini selects the reception programs; the default is still rtl_sdr and SatDump
 	•	optimize_gain.py finds the best gain and bias-T setting during a pass
+	•	satpimerge.py fills the gaps of a pass with the packets of a second station, see [merge] in config.ini
 	•	optional recording of the raw IQ stream of every pass
 	•	iq_combine.py combines the recordings of two stations
 	•	pass and refresh timers are systemd user units, no sudo rule needed any more

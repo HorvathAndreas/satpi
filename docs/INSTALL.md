@@ -232,9 +232,41 @@ receiver = satpireceive
 decoder = satpidecode
 ```
 
-There is no fallback: if a selected program is missing, the pass fails. SatDump is still needed, it renders its images
-after the pass. The additional images of `satpirender` (section `[render]`) work with both. Details:
-[src/README.md](../src/README.md).
+There is no fallback: if a selected program is missing, the pass fails. `satpirender` (section `[render]`) makes the
+finished images after the pass; it works with both decoders. Details: [src/README.md](../src/README.md).
+
+SatDump also decodes every pass again and writes its own images to `MSU-MR/`. If the images of `satpirender` are enough
+for you, switch that off. It saves time and about 160 MB per good pass:
+
+```ini
+[decode]
+enabled = false
+```
+
+### Second station (optional)
+
+If a second satpi station receives the same METEOR-M passes, this station can fill its gaps with the packets of the
+other one. Set this up only on the station that should make the common images, here with `satpi7.local` as the other
+station.
+
+Create an SSH key without a passphrase, if there is none yet, and copy it to the other station:
+
+```bash
+ls ~/.ssh/id_ed25519 || ssh-keygen -t ed25519 -N "" -f ~/.ssh/id_ed25519
+ssh-copy-id satpi7.local
+ssh -o BatchMode=yes satpi7.local hostname      # must work without a question
+```
+
+Then switch it on in `config/config.ini`:
+
+```ini
+[merge]
+enabled = true
+partner_host = satpi7.local
+```
+
+The common images are in `satpimerge/` of every pass to which the other station could add packets. If the user names on
+the two stations differ, write `partner_host = USER@satpi7.local`.
 
 ## 9. Run the initial pipeline
 
