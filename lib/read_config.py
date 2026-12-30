@@ -85,6 +85,7 @@ KNOWN_KEYS: Dict[str, Set[str]] = {
         "color_coast", "color_borders", "color_capitals", "color_metropolises",
         "color_text", "text_size",
     },
+    "merge": {"enabled", "partner_host", "partner_dir", "wait_seconds"},
     "software": {"receiver", "decoder", "satpireceive_bin", "satpidecode_bin"},
     "processing_thresholds": {
         "score_fair", "score_good",
@@ -253,6 +254,7 @@ def _parse_sections(
         ("iq_recording", _parse_iq_recording),
         ("software", _parse_software),
         ("render", _parse_render),
+        ("merge", _parse_merge),
     ]
     for key, fn in optional_parsers:
         if not parser.has_section(key):
@@ -657,6 +659,22 @@ def _parse_render(p: configparser.ConfigParser) -> Dict[str, Any]:
         # Checked by satpirender itself; empty = all images that make sense
         "images": p.get("render", "images", fallback="").replace(" ", ""),
         "fill_gaps": p.getboolean("render", "fill_gaps", fallback=False),
+    }
+
+
+def _parse_merge(p: configparser.ConfigParser) -> Dict[str, Any]:
+    enabled = p.getboolean("merge", "enabled", fallback=False)
+    host = p.get("merge", "partner_host", fallback="").strip()
+    if enabled and not host:
+        raise ConfigError("[merge] partner_host is empty")
+    wait_seconds = p.getint("merge", "wait_seconds", fallback=120)
+    if not 0 <= wait_seconds <= 1800:
+        raise ConfigError("[merge] wait_seconds must be between 0 and 1800")
+    return {
+        "enabled": enabled,
+        "partner_host": host,
+        "partner_dir": p.get("merge", "partner_dir", fallback="").strip() or "~/satpi/results/passes",
+        "wait_seconds": wait_seconds,
     }
 
 

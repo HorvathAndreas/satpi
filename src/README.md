@@ -109,6 +109,32 @@ on the command line override it. `--rotate` is always given on the command line.
 
 Images whose channel was not transmitted, or that need daylight at night, are skipped.
 
+## Two stations (satpimerge)
+
+Two stations that receive the same pass rarely miss the same packets. `bin/satpimerge.py` fills the gaps of this station
+with the packets of the other one:
+
+```ini
+[merge]
+enabled = true
+partner_host = satpi7.local
+```
+
+Set this on one station only. It needs an SSH login with a key on the other station; test it with
+`ssh -o BatchMode=yes satpi7.local true`. After every pass the merged CADU file and its images are in
+`results/passes/PASS_ID/satpimerge/`, rendered with the settings of `[render]`. The images of this station alone stay in
+`satpirender/`.
+
+- If the other station adds nothing, there is no `satpimerge/` directory.
+- There is no fallback: if the other station cannot be reached or has not received the pass, the step fails and
+  `satpimerge.log` says why. All other steps still run.
+
+By hand, for an earlier pass:
+
+```bash
+python3 bin/post_processing.py --pass-id "PASS_ID" --merge --decode false --render false --db false --plots false --copy false --notify false
+```
+
 ## Notes
 
 The progress line is only shown in a terminal, not in log files. `NO_COLOR=1` switches the colors off.

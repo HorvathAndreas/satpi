@@ -6,6 +6,8 @@ Postprocessing nach Pass-Aufzeichnung: Decode, Copy, Notify, DB-Import, Plotting
 Ein oder mehrere bereits aufgezeichnete Pässe verarbeiten.
 Abhängig von Execution-Flags:
   --decode → SatDump offline CADU-Decode (Bilder erzeugen)
+  --render → Bilder mit satpirender erzeugen
+  --merge  → Lücken mit Paketen einer zweiten Station füllen (satpimerge)
   --copy   → rclone copy zum Remote
   --notify → Mail-Benachrichtigung senden
   --db     → Import zu SQLite reception.db
@@ -54,8 +56,9 @@ def str2bool(v: Optional[str]) -> bool:
 
 DECODE_TIMEOUT_SECONDS = 30 * 60
 RENDER_TIMEOUT_SECONDS = 5 * 60
+MERGE_TIMEOUT_SECONDS = 5 * 60      # plus [merge] wait_seconds
 
-# The only pipeline satpirender can handle (LRPT of METEOR-M N2-3 / N2-4).
+# The only pipeline satpirender and satpimerge can handle (LRPT of METEOR-M N2-3 / N2-4).
 SATPIRENDER_PIPELINE = "meteor_m2-x_lrpt"
 COPY_TIMEOUT_SECONDS = 30 * 60
 MAIL_TIMEOUT_SECONDS = 60
@@ -81,6 +84,7 @@ def _run_with_timeout(
     timeout: int,
     log_path: Optional[str] = None,
     cwd: Optional[str] = None,
+    ok_codes: Tuple[int, ...] = (0,),
 ) -> int:
     """Run a command with timeout, log output if requested."""
     logger.info("Running: %s", " ".join(cmd))
@@ -99,7 +103,7 @@ def _run_with_timeout(
         logger.error("Command timed out after %ds: %s", timeout, " ".join(cmd))
         return 124
 
-    if proc.returncode != 0:
+    if proc.returncode not in ok_codes:
         logger.error("Command failed with rc=%s", proc.returncode)
         # When log_path is set, stderr is merged into the log file (proc.stderr is None).
         # Read the tail of the log to surface the failure message.
@@ -315,13 +319,77 @@ def render_pass(
     if not os.path.exists(cadu_file) or os.path.getsize(cadu_file) == 0:
         logger.info("No CADU data in %s, nothing to render", pass_id)
         return True
+    return _run_satpirender(
+        config, pass_id, reception_payload, cadu_file,
+        os.path.join(pass_dir, "satpirender"),
+        os.path.join(pass_dir, "satpirender.log"),
+    )
 
+
+def merge_pass(
+    config: Dict[str, Any],
+    pass_id: str,
+    pass_dir: str,
+    reception_payload: Dict[str, Any],
+) -> bool:
+    """Fill gaps with the packets of a second station and render the result.
+
+    Writes the merged CADU file and its images to <pass_dir>/satpimerge/. If the
+    partner adds nothing there is no second set of images; that is not a failure.
+    """
+    pipeline = reception_payload.get("pipeline", "")
+    if pipeline != SATPIRENDER_PIPELINE:
+        logger.info("satpimerge does not support pipeline '%s', skipping", pipeline)
+        return True
+
+    cfg = config.get("merge", {})
+    if not cfg.get("partner_host"):
+        logger.error("[merge] partner_host is not configured")
+        return False
+    merge_dir = os.path.join(pass_dir, "satpimerge")
+    merged_file = os.path.join(merge_dir, f"{pipeline}.cadu")
+    wait_seconds = cfg.get("wait_seconds", 120)
+    cmd = [
+        config.get("paths", {}).get("python_bin", "python3"),
+        str(Path(__file__).resolve().parent / "satpimerge.py"),
+        "--input", os.path.join(pass_dir, f"{pipeline}.cadu"),
+        "--output", merged_file,
+        "--pass-id", pass_id,
+        "--partner-host", cfg["partner_host"],
+        "--partner-dir", cfg["partner_dir"],
+        "--wait", str(wait_seconds),
+    ]
+    merge_log = os.path.join(pass_dir, "satpimerge.log")
+    rc = _run_with_timeout(
+        cmd, timeout=MERGE_TIMEOUT_SECONDS + wait_seconds, log_path=merge_log, ok_codes=(0, 3),
+    )
+    if rc == 3:
+        logger.info("%s adds nothing to %s", cfg["partner_host"], pass_id)
+        return True
+    if rc != 0:
+        logger.error("Merge failed (rc=%s). Full output: %s", rc, merge_log)
+        return False
+    return _run_satpirender(
+        config, pass_id, reception_payload, merged_file, merge_dir,
+        os.path.join(merge_dir, "satpirender.log"),
+    )
+
+
+def _run_satpirender(
+    config: Dict[str, Any],
+    pass_id: str,
+    reception_payload: Dict[str, Any],
+    cadu_file: str,
+    output_dir: str,
+    render_log: str,
+) -> bool:
+    """Run satpirender with the settings of [render]."""
     cfg = config.get("render", {})
     cmd = [
         config.get("paths", {}).get("python_bin", "python3"),
         str(Path(__file__).resolve().parent / "satpirender.py"),
         "--input", cadu_file,
-        "--output-dir", os.path.join(pass_dir, "satpirender"),
+        "--output-dir", output_dir,
     ]
     if cfg.get("images"):
         cmd += ["--images", cfg["images"]]
@@ -338,7 +406,6 @@ def render_pass(
     if str(reception_payload.get("direction", "")).startswith("south"):
         cmd.append("--rotate")
 
-    render_log = os.path.join(pass_dir, "satpirender.log")
     rc = _run_with_timeout(cmd, timeout=RENDER_TIMEOUT_SECONDS, log_path=render_log)
     if rc == 2:
         logger.info("Nothing to render for %s (see %s)", pass_id, render_log)
@@ -558,6 +625,8 @@ PASS SELECTION (choose one):
 
 EXECUTION FLAGS (combine as needed):
   --decode                   Offline-decode the recorded CADU stream into images
+  --render                   Render images with satpirender
+  --merge                    Fill gaps with the packets of a second station
   --copy                     Copy pass output to rclone remote
   --notify                   Send mail notification
   --db                       Import reception data to SQLite
@@ -622,6 +691,13 @@ EXAMPLES:
         nargs="?",
         const="true",
         help="Render images with satpirender (true/false, default: config [render] enabled)",
+    )
+    p.add_argument(
+        "--merge",
+        type=str2bool,
+        nargs="?",
+        const="true",
+        help="Fill gaps with the packets of a second station (true/false, default: config [merge] enabled)",
     )
     p.add_argument(
         "--copy",
@@ -725,14 +801,15 @@ def main() -> int:
     # Determine execution steps: CLI args override config defaults
     decode_enabled = args.decode if args.decode is not None else config.get("decode", {}).get("enabled", False)
     render_enabled = args.render if args.render is not None else config.get("render", {}).get("enabled", False)
+    merge_enabled = args.merge if args.merge is not None else config.get("merge", {}).get("enabled", False)
     copy_enabled = args.copy if args.copy is not None else config.get("copytarget", {}).get("enabled", False)
     notify_enabled = args.notify if args.notify is not None else config.get("notify", {}).get("enabled", False)
     db_enabled = args.db if args.db is not None else config.get("database", {}).get("enabled", False)
     plots_enabled = args.plots if args.plots is not None else config.get("plots", {}).get("enabled", False)
 
     logger.info(
-        "Execution flags: decode=%s render=%s db=%s plots=%s copy=%s notify=%s",
-        decode_enabled, render_enabled, db_enabled, plots_enabled, copy_enabled, notify_enabled,
+        "Execution flags: decode=%s render=%s merge=%s db=%s plots=%s copy=%s notify=%s",
+        decode_enabled, render_enabled, merge_enabled, db_enabled, plots_enabled, copy_enabled, notify_enabled,
     )
 
     # Process passes
@@ -755,10 +832,11 @@ def main() -> int:
             # Execute enabled steps in correct order:
             # 1. Decode (CADU -> images via SatDump offline pipeline)
             # 2. Render (CADU -> images via satpirender)
-            # 3. DB Import (populate database with samples)
-            # 4. Plots (generate plots from database data)
-            # 5. Copy (copy everything — including decoded images and plots — to remote)
-            # 6. Notify (send notification with link to copied files)
+            # 3. Merge (fill gaps with packets of a second station, render again)
+            # 4. DB Import (populate database with samples)
+            # 5. Plots (generate plots from database data)
+            # 6. Copy (copy everything — including decoded images and plots — to remote)
+            # 7. Notify (send notification with link to copied files)
             copy_ok = False
             target = None
             link = None
@@ -779,6 +857,12 @@ def main() -> int:
                 logger.info("Step: Render")
                 if not render_pass(config, pass_id, pass_dir, reception_payload):
                     logger.warning("Render step failed for %s", pass_id)
+                    failed_count += 1
+
+            if merge_enabled:
+                logger.info("Step: Merge")
+                if not merge_pass(config, pass_id, pass_dir, reception_payload):
+                    logger.warning("Merge step failed for %s", pass_id)
                     failed_count += 1
 
             if db_enabled:

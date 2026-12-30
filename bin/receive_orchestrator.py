@@ -179,8 +179,8 @@ def post_process_pass(
     cmd = [python_bin, script, "--pass-output-dir", pass_output_dir]
     if db_only:
         # Failed reception: record the attempt in the DB, nothing else.
-        cmd += ["--decode", "false", "--render", "false", "--plots", "false",
-                "--copy", "false", "--notify", "false", "--db", "true"]
+        cmd += ["--decode", "false", "--render", "false", "--merge", "false",
+                "--plots", "false", "--copy", "false", "--notify", "false", "--db", "true"]
 
     rc, _stdout, stderr = run_subprocess(
         cmd,

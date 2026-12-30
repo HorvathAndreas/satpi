@@ -13,6 +13,7 @@ Features
 	•	SatDump live reception and offline decode
 	•	own receiver, LRPT decoder and image renderer for METEOR-M (optional, see src/README.md)
 	•	rendered images with coastlines, borders and cities
+	•	gaps filled with the packets of a second station (optional)
 	•	measurement of the best gain and bias-T setting during a pass
 	•	optional recording of the raw IQ stream
 	•	structured reception.json output per pass
@@ -116,6 +117,7 @@ satpi/
 │   ├── query_reception_db.py
 │   ├── receive_orchestrator.py
 │   ├── receive_pass.py
+│   ├── satpimerge.py
 │   ├── satpirender.py
 │   ├── schedule_passes.py
 │   ├── test_reception.py
@@ -224,11 +226,15 @@ Captures one scheduled pass. Prepares the pass-specific output directory, starts
 
 bin/post_processing.py
 
-Runs the configurable post-capture chain for one or more passes: offline SatDump decode of the CADU stream, image rendering (satpirender.py), SQLite import (import_to_db.py), plot rendering (plot_reception.py), rclone copy, and email notification. Each step can be forced on/off via --decode/--render/--copy/--notify/--db/--plots, independent of the config.ini defaults. Accepts --pass-id, --reception-json, --pass-output-dir, or --last N to select passes, and --force-decode to redo decoding even if output already exists. Logs to post_processing.log inside the pass directory.
+Runs the configurable post-capture chain for one or more passes: offline SatDump decode of the CADU stream, image rendering (satpirender.py), filling gaps from a second station (satpimerge.py), SQLite import (import_to_db.py), plot rendering (plot_reception.py), rclone copy, and email notification. Each step can be forced on/off via --decode/--render/--merge/--copy/--notify/--db/--plots, independent of the config.ini defaults. Accepts --pass-id, --reception-json, --pass-output-dir, or --last N to select passes, and --force-decode to redo decoding even if output already exists. Logs to post_processing.log inside the pass directory.
 
 bin/optimize_gain.py
 
 Finds the gain (and bias-T setting) with the best SNR. During one pass satpireceive changes between the settings every second, so all of them are compared at nearly the same satellite position. Can wait for a pass or schedule itself (--schedule). See src/README.md.
+
+bin/satpimerge.py
+
+Fills the gaps of a METEOR-M pass with the packets of a second station. Every packet carries a number, so packets that this station missed can be taken from the CADU file of the other one. Reads that file over SSH (key login) or from disk. Settings: [merge] in config.ini, only on the station that should write the merged images. See src/README.md.
 
 bin/satpirender.py
 
@@ -371,6 +377,7 @@ Before running satpi, at minimum you should review and adapt these settings in c
 Additional sections worth reviewing once the basic pipeline is running:
 	•	[software] — programs that receive and decode: rtl_sdr or satpireceive, satdump or satpidecode
 	•	[render] — images of satpirender, map layers, colors and text size
+	•	[merge] — fill gaps with the packets of a second station
 	•	[iq_recording] — record the raw IQ stream, how long to keep it
 	•	[loxone] — optional solar and brightness values from a Loxone Miniserver for the noise measurements
 	•	[decode] / [database] / [plots] — toggle the post_processing.py steps independently
@@ -552,9 +559,10 @@ results/passes/2026-04-10_16-07-30_METEOR-M2-4/
 A pass directory may contain:
 	•	reception.json
 	•	<pipeline>.cadu (raw CADU stream)
-	•	receive_pass.log, satdump_live.log or satpidecode_live.log, rtl_sdr.log or satpireceive.log, decode.log, satpirender.log, post_processing.log
+	•	receive_pass.log, satdump_live.log or satpidecode_live.log, rtl_sdr.log or satpireceive.log, decode.log, satpirender.log, satpimerge.log, post_processing.log
 	•	satpidecode/ (raw images and reception.csv, only with satpidecode)
 	•	satpirender/ (rendered images, *_map.png with the map)
+	•	satpimerge/ (merged CADU file and its images, only if the second station added packets)
 	•	<pass_id>_skyplot.png, <pass_id>_snr.png, <pass_id>_states.png
 	•	decoded image products
 	•	MSU-MR/ or AVHRR/
