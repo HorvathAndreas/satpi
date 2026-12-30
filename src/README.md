@@ -128,8 +128,19 @@ enabled = true
 partner_host = satpi7.local
 ```
 
-Set this on one station only. It needs an SSH login with a key on the other station; test it with
-`ssh -o BatchMode=yes satpi7.local true`. After every pass the merged CADU file and its images are in
+`partner_host` is for a station in the same network. It needs an SSH login with a key; test it with
+`ssh -o BatchMode=yes satpi7.local true`.
+
+A station at another place is read from the cloud storage it uploads to, with rclone:
+
+```ini
+[merge]
+enabled = true
+partner_remote = dropbox:satpi7
+wait_seconds = 600
+```
+
+Set only one of the two, and only on the station that should make the common images. After every pass the merged CADU file and its images are in
 `results/passes/PASS_ID/satpimerge/`, rendered with the settings of `[render]`. The images of this station alone stay in
 `satpirender/`.
 

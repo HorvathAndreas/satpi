@@ -234,7 +234,7 @@ Finds the gain (and bias-T setting) with the best SNR. During one pass satpirece
 
 bin/satpimerge.py
 
-Fills the gaps of a METEOR-M pass with the packets of a second station. Every packet carries a number, so packets that this station missed can be taken from the CADU file of the other one. Reads that file over SSH (key login) or from disk. Settings: [merge] in config.ini, only on the station that should write the merged images. See src/README.md.
+Fills the gaps of a METEOR-M pass with the packets of a second station. Every packet carries a number, so packets that this station missed can be taken from the CADU file of the other one. Reads that file over SSH (key login), from cloud storage with rclone (for a station at another place) or from disk. Settings: [merge] in config.ini, only on the station that should write the merged images. See src/README.md.
 
 bin/satpirender.py
 
@@ -701,7 +701,7 @@ New since v1.4.1:
 	•	own programs for METEOR-M: satpireceive (reads the dongle), satpidecode (LRPT decoder), satpirender (images with map)
 	•	[software] in config.ini selects the reception programs; the default is still rtl_sdr and SatDump
 	•	optimize_gain.py finds the best gain and bias-T setting during a pass
-	•	satpimerge.py fills the gaps of a pass with the packets of a second station, see [merge] in config.ini
+	•	satpimerge.py fills the gaps of a pass with the packets of a second station, in the same network or over the internet, see [merge] in config.ini
 	•	optional recording of the raw IQ stream of every pass
 	•	iq_combine.py combines the recordings of two stations
 	•	pass and refresh timers are systemd user units, no sudo rule needed any more

@@ -246,10 +246,28 @@ enabled = false
 ### Second station (optional)
 
 If a second satpi station receives the same METEOR-M passes, this station can fill its gaps with the packets of the
-other one. Set this up only on the station that should make the common images, here with `satpi7.local` as the other
-station.
+other one. Set this up only on the station that should make the common images. The other station needs no changes.
 
-Create an SSH key without a passphrase, if there is none yet, and copy it to the other station:
+**At another place, over the internet:** the other station uploads its passes to cloud storage (`[copytarget]`), and
+this station fetches the packets from there, a few megabytes per pass. rclone needs access to the same storage on both
+stations. If the other station has `rclone_remote = dropbox` and `rclone_dir = satpi7`, test it and switch it on with:
+
+```bash
+rclone lsf dropbox:satpi7
+```
+
+```ini
+[merge]
+enabled = true
+partner_remote = dropbox:satpi7
+wait_seconds = 600
+```
+
+A place some kilometres away already helps, because the local interference and the horizon are different. A place some
+hundred kilometres away also makes the images longer.
+
+**In the same network, over SSH** (faster): here with `satpi7.local` as the other station. Create an SSH key without a
+passphrase, if there is none yet, and copy it to the other station:
 
 ```bash
 ls ~/.ssh/id_ed25519 || ssh-keygen -t ed25519 -N "" -f ~/.ssh/id_ed25519
@@ -257,7 +275,7 @@ ssh-copy-id satpi7.local
 ssh -o BatchMode=yes satpi7.local hostname      # must work without a question
 ```
 
-Then switch it on in `config/config.ini`:
+Then switch it on in `config/config.ini`, with either `partner_host` or `partner_remote`:
 
 ```ini
 [merge]

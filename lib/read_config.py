@@ -85,7 +85,7 @@ KNOWN_KEYS: Dict[str, Set[str]] = {
         "color_coast", "color_borders", "color_capitals", "color_metropolises",
         "color_text", "text_size",
     },
-    "merge": {"enabled", "partner_host", "partner_dir", "wait_seconds"},
+    "merge": {"enabled", "partner_host", "partner_dir", "partner_remote", "wait_seconds"},
     "software": {"receiver", "decoder", "satpireceive_bin", "satpidecode_bin"},
     "processing_thresholds": {
         "score_fair", "score_good",
@@ -665,14 +665,18 @@ def _parse_render(p: configparser.ConfigParser) -> Dict[str, Any]:
 def _parse_merge(p: configparser.ConfigParser) -> Dict[str, Any]:
     enabled = p.getboolean("merge", "enabled", fallback=False)
     host = p.get("merge", "partner_host", fallback="").strip()
-    if enabled and not host:
-        raise ConfigError("[merge] partner_host is empty")
+    remote = p.get("merge", "partner_remote", fallback="").strip()
+    if enabled and bool(host) == bool(remote):
+        raise ConfigError("[merge] set either partner_host or partner_remote")
+    if remote and ":" not in remote:
+        raise ConfigError("[merge] partner_remote must look like dropbox:satpi7")
     wait_seconds = p.getint("merge", "wait_seconds", fallback=120)
     if not 0 <= wait_seconds <= 1800:
         raise ConfigError("[merge] wait_seconds must be between 0 and 1800")
     return {
         "enabled": enabled,
         "partner_host": host,
+        "partner_remote": remote,
         "partner_dir": p.get("merge", "partner_dir", fallback="").strip() or "~/satpi/results/passes",
         "wait_seconds": wait_seconds,
     }

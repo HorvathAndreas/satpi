@@ -343,8 +343,14 @@ def merge_pass(
         return True
 
     cfg = config.get("merge", {})
-    if not cfg.get("partner_host"):
-        logger.error("[merge] partner_host is not configured")
+    if cfg.get("partner_remote"):
+        partner = cfg["partner_remote"]
+        source = ["--partner-remote", partner]
+    elif cfg.get("partner_host"):
+        partner = cfg["partner_host"]
+        source = ["--partner-host", partner, "--partner-dir", cfg["partner_dir"]]
+    else:
+        logger.error("[merge] partner_host or partner_remote is not configured")
         return False
     merge_dir = os.path.join(pass_dir, "satpimerge")
     merged_file = os.path.join(merge_dir, f"{pipeline}.cadu")
@@ -355,8 +361,7 @@ def merge_pass(
         "--input", os.path.join(pass_dir, f"{pipeline}.cadu"),
         "--output", merged_file,
         "--pass-id", pass_id,
-        "--partner-host", cfg["partner_host"],
-        "--partner-dir", cfg["partner_dir"],
+        *source,
         "--wait", str(wait_seconds),
     ]
     merge_log = os.path.join(pass_dir, "satpimerge.log")
@@ -364,7 +369,7 @@ def merge_pass(
         cmd, timeout=MERGE_TIMEOUT_SECONDS + wait_seconds, log_path=merge_log, ok_codes=(0, 3),
     )
     if rc == 3:
-        logger.info("%s adds nothing to %s", cfg["partner_host"], pass_id)
+        logger.info("%s adds nothing to %s", partner, pass_id)
         return True
     if rc != 0:
         logger.error("Merge failed (rc=%s). Full output: %s", rc, merge_log)
@@ -449,7 +454,8 @@ def copy_output(
     upload_log = os.path.join(log_dir, f"{pass_id}-upload.log")
 
     rc = _run_with_timeout(
-        ["rclone", "copy", pass_output_dir, target],
+        # Small files first: a second station may be waiting for the packets.
+        ["rclone", "copy", "--order-by", "size,ascending", pass_output_dir, target],
         timeout=COPY_TIMEOUT_SECONDS,
         log_path=upload_log,
     )
