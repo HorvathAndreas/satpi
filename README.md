@@ -40,6 +40,8 @@ How to run the server: [server/README.md](server/README.md)
     satpi setup         # station ID, key, position
     satpi status        # is everything working?
     satpi passes        # what comes next?
+    satpi noise         # how strong is the interference here? For placing the antenna
+    satpi gain          # find the best gain during a pass
 
 Settings are in `station/config.ini`. The exact position stays there, satpi.org
 gets it rounded to about 10 km.

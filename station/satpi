@@ -9,6 +9,8 @@ the frames of all stations.
   satpi status     is everything working?
   satpi passes     the next passes over this station
   satpi test       receive for 20 seconds, without upload
+  satpi noise      how strong is the interference here? For moving the antenna
+  satpi gain       find the best gain during one of the next passes
   satpi update     install the latest version
   satpi run        receive every pass (started by systemd)
 
@@ -20,6 +22,7 @@ from __future__ import annotations
 import argparse
 import configparser
 import csv
+import fcntl
 import json
 import math
 import os
@@ -32,9 +35,10 @@ import sys
 import time
 import urllib.error
 import urllib.request
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Dict, List, NamedTuple, Optional
+from typing import Any, Dict, Iterator, List, NamedTuple, Optional
 
 from sgp4.api import Satrec, jday
 
@@ -47,6 +51,8 @@ QUEUE = DATA / "queue"              # recorded, waiting for the upload
 SENT = DATA / "sent"                # kept for a few days
 REFUSED = DATA / "refused"
 ORBIT = DATA / "orbit.json"
+RADIO_LOCK = DATA / "radio.lock"
+GAIN_WISH, GAIN_RESULT = DATA / "gain.wish", DATA / "gain.json"
 RECEIVER, DECODER = HOME / "bin" / "satpireceive", HOME / "bin" / "satpidecode"
 
 SAMPLE_RATE = 2_400_000
@@ -55,6 +61,9 @@ ORBIT_REFRESH = 6 * 3600
 ORBIT_OLD_DAYS = 14
 KEEP_SENT_DAYS = 7
 SERVICE = "satpi.service"
+GAIN_ELEVATION = 40                 # the gain is measured on a good pass
+GAIN_MARGIN = timedelta(seconds=60)
+GAIN_FREE_BYTES = 12e9
 
 
 class Problem(Exception):
@@ -278,15 +287,34 @@ def find_passes(config: Config, hours: float, since: Optional[datetime] = None) 
 
 # --- Receiving ---------------------------------------------------------------
 
+@contextmanager
+def radio_to_myself() -> Iterator[None]:
+    """Only one program can use the RTL-SDR."""
+    DATA.mkdir(parents=True, exist_ok=True)
+    with open(RADIO_LOCK, "w") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise Problem("the radio is busy, the station is receiving or measuring right now") from None
+        yield
+
+
+def radio_command(config: Config, frequency: int, seconds: float) -> List[str]:
+    return [str(RECEIVER), "--frequency", str(frequency), "--sample-rate", str(SAMPLE_RATE), "--device", config.device,
+            "--duration", f"{seconds:.0f}"] + (["--bias-t"] if config.bias_t else [])
+
+
+def radio_problem(messages: str) -> Problem:
+    errors = [line for line in messages.splitlines() if line.startswith("Error")]
+    return Problem(errors[-1][7:] if errors else "the radio stopped")
+
+
 def receive(config: Config, frequency: int, until: datetime, cadu: Path) -> int:
     """Record and decode until *until*. Returns the number of correct frames."""
     seconds = (until - datetime.now(timezone.utc)).total_seconds()
     if seconds <= 0:
         return 0
-    command = [str(RECEIVER), "--frequency", str(frequency), "--sample-rate", str(SAMPLE_RATE), "--gain", str(config.gain),
-               "--device", config.device, "--duration", f"{seconds:.0f}", "--stdout"]
-    if config.bias_t:
-        command.append("--bias-t")
+    command = radio_command(config, frequency, seconds) + ["--gain", str(config.gain), "--stdout"]
     radio = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=False)
     decoder = subprocess.Popen([str(DECODER), "--input", "-", "--sample-rate", str(SAMPLE_RATE), "--output", str(cadu)],
                                stdin=radio.stdout, stderr=subprocess.DEVNULL)
@@ -300,9 +328,8 @@ def receive(config: Config, frequency: int, until: datetime, cadu: Path) -> int:
             process.terminate()
             process.wait()
         raise
-    errors = [line for line in problem.splitlines() if line.startswith("Error")]
     if code == 1:
-        raise Problem(errors[-1][7:] if errors else "the radio stopped")
+        raise radio_problem(problem)
     if decoded == 1:
         raise Problem("the decoder stopped, is the disk full?")
     return cadu.stat().st_size // 1024
@@ -333,6 +360,42 @@ def record(config: Config, p: Pass) -> None:
     info = {"satellite": p.satellite.number, "start": iso(begin), "end": iso(p.end + MARGIN), "report": report}
     cadu.rename(QUEUE / f"{name}.cadu")
     (QUEUE / f"{name}.json").write_text(json.dumps(info), "utf-8")
+
+
+def measure_gain(config: Config, p: Pass) -> None:
+    """Use this pass to compare the gains. Its frames are lost."""
+    import measure                                      # needs numpy, which takes a while to load
+
+    say(f"Measuring the gain with {p.satellite.name}, up to {p.elevation:.0f} degrees, until {p.end.astimezone():%H:%M}")
+    iq = DATA / "gain.cu8"
+    meta_file = Path(f"{iq}.json")
+    try:
+        if shutil.disk_usage(DATA).free < GAIN_FREE_BYTES:
+            raise Problem(f"not enough free space, {GAIN_FREE_BYTES / 1e9:.0f} GB are needed")
+        seconds = (p.end + GAIN_MARGIN - datetime.now(timezone.utc)).total_seconds()
+        steps = subprocess.run([str(RECEIVER), "--device", config.device, "--list-gains"], capture_output=True, text=True)
+        if steps.returncode:
+            raise radio_problem(steps.stderr)
+        gains = ",".join(f"{g:.1f}" for g in measure.gains_to_try([float(g) for g in steps.stdout.split()], config.gain))
+        radio = subprocess.run(radio_command(config, p.satellite.frequency, seconds)
+                               + ["--gain-sweep", gains, "--output", str(iq)], capture_output=True, text=True)
+        if radio.returncode == 1:
+            raise radio_problem(radio.stderr)
+        meta = json.loads(meta_file.read_text("utf-8"))
+        zero = datetime.fromisoformat(meta["first_chunk_utc"].replace("Z", "+00:00"))
+        found = measure.evaluate(str(iq), meta, (p.start - zero).total_seconds(), (p.end - zero).total_seconds(), config.gain)
+        result = {"pass": f"{p.satellite.name}, {p.start.astimezone():%d %b %H:%M}", "measured_with": config.gain, "best": found.choice, "text": found.text,
+                  "gains": [{"gain": r.setting.gain, "snr": round(r.snr_db, 1), "difference": round(r.difference, 1), "error": round(r.error, 1),
+                             "clipped": round(100 * r.clipped, 1), "visible": r.visible} for r in found.results]}
+        say(f"Gain: {found.text}. Show and use it with: satpi gain")
+        GAIN_WISH.unlink(missing_ok=True)
+    except (Problem, measure.SweepError) as e:
+        result = {"error": str(e)}
+        say(f"The gain could not be measured: {e}. Trying again on the next good pass")
+    finally:
+        iq.unlink(missing_ok=True)
+        meta_file.unlink(missing_ok=True)
+    GAIN_RESULT.write_text(json.dumps(result), "utf-8")
 
 
 def send_queue(config: Config) -> None:
@@ -395,12 +458,17 @@ def run(config: Config) -> int:
         if announced != (p.satellite.number, p.end):
             say(f"Next: {p.satellite.name} at {p.start.astimezone():%a %H:%M:%S}, up to {p.elevation:.0f} degrees")
             announced = (p.satellite.number, p.end)
-        wait = (p.start - MARGIN - now).total_seconds()
+        gain = GAIN_WISH.exists() and p.elevation >= GAIN_ELEVATION and p.start > now
+        wait = (p.start - (GAIN_MARGIN if gain else MARGIN) - now).total_seconds()
         if wait > 0:
             time.sleep(min(wait, 600))              # often enough to retry uploads
             continue
         if p.end > now:
-            record(config, p)
+            try:
+                with radio_to_myself():
+                    (measure_gain if gain else record)(config, p)
+            except Problem as e:
+                say(f"Pass missed: {e}")
         done = p.end + timedelta(seconds=1)
 
 
@@ -455,7 +523,8 @@ def command_test(config: Config) -> int:
     DATA.mkdir(exist_ok=True)
     cadu = DATA / "test.part"
     try:
-        frames = receive(config, satellites(config)[0].frequency, datetime.now(timezone.utc) + timedelta(seconds=20), cadu)
+        with radio_to_myself():
+            frames = receive(config, satellites(config)[0].frequency, datetime.now(timezone.utc) + timedelta(seconds=20), cadu)
         with open(f"{cadu}.csv", encoding="utf-8") as f:
             overload = max((float(r["clipping_percent"]) for r in csv.DictReader(f)), default=0)
     finally:
@@ -466,6 +535,78 @@ def command_test(config: Config) -> int:
     field("Frames", str(frames) if frames else "0, normal unless a satellite is above you right now")
     print()
     return 0
+
+
+def command_noise(config: Config) -> int:
+    import measure
+
+    title("interference at 137.9 MHz, stop with Ctrl-C")
+    print("  Move the antenna or switch things off and watch the number. Lower is better.")
+    print("  3 dB less noise are as good as an antenna of twice the size.\n")
+    lowest = highest = None
+    now = datetime.now(timezone.utc)
+    seconds = min([3600.0] + [(p.start - MARGIN - now).total_seconds() - 15 for p in find_passes(config, 2)])
+    if seconds < 30:
+        raise Problem("a satellite is about to pass, try again after it")
+    with radio_to_myself():
+        radio = subprocess.Popen(radio_command(config, satellites(config)[0].frequency, seconds) + ["--gain", str(config.gain), "--stdout"],
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        try:
+            for level, clipped in measure.noise_levels(radio.stdout, SAMPLE_RATE):
+                lowest, highest = min(level, lowest or level), max(level, highest or level)
+                bar = "█" * max(1, min(40, round(level + 60)))
+                text = (f"  {level:6.1f} dB  {bar:<40}  lowest {lowest:.1f}, highest {highest:.1f}"
+                        + (paint("31", "  OVERLOAD, lower the gain") if clipped > 0.01 else ""))
+                print(f"\r\033[K{text}" if COLOR else text, end="" if COLOR else "\n", flush=True)
+        finally:
+            radio.terminate()
+            radio.wait()
+    if lowest is None:
+        raise radio_problem(radio.stderr.read().decode(errors="replace"))
+    print()
+    return 0
+
+
+def command_gain(config: Config) -> int:
+    title("gain")
+    if GAIN_RESULT.exists():
+        result = json.loads(GAIN_RESULT.read_text("utf-8"))
+        if "error" in result:
+            field("Last try", result["error"], "bad")
+        else:
+            field("Measured", result["pass"])
+            print("\n  " + paint("2", f"  {'Gain':<10}{'Signal':>9}{'Difference':>16}   Clipped"))
+            for g in result["gains"]:
+                mark = paint("32", "●") if g["gain"] == result["best"] else "○"
+                name, now = f"{g['gain']:.1f} dB", "  (now)" if g["gain"] == config.gain else ""
+                if not g["visible"]:
+                    print(f"  {mark} {name:<10}{'no signal':>25}   {g['clipped']:>6.1f}%{now}")
+                    continue
+                difference = "best" if g["difference"] == 0 else f"{g['difference']:+.1f} ± {g['error']:.1f} dB"
+                print(f"  {mark} {name:<10}{g['snr']:>6.1f} dB{difference:>16}   {g['clipped']:>6.1f}%{now}")
+            print(f"\n  {paint('1', 'Result')}  {result['text']}\n")
+            if result["best"] != config.gain and ask(f"Use {result['best']:.1f} dB from now on? yes or no", "yes", yes_or_no):
+                write_config(config._replace(gain=result["best"]))
+                field("Saved", "restart the station with: sudo systemctl restart satpi", "ok")
+                return 0
+    if not GAIN_WISH.exists():
+        if not ask("Measure on the next good pass? Its frames are lost for the picture. yes or no", "yes", yes_or_no):
+            return 0
+        DATA.mkdir(parents=True, exist_ok=True)
+        GAIN_WISH.touch()
+        GAIN_RESULT.unlink(missing_ok=True)
+    good = [p for p in find_passes(config, 72) if p.elevation >= GAIN_ELEVATION and p.start > datetime.now(timezone.utc) + GAIN_MARGIN]
+    if not good:
+        raise Problem(f"no pass above {GAIN_ELEVATION} degrees within 3 days")
+    field("Planned", f"{good[0].satellite.name}, {good[0].start.astimezone():%a %H:%M}, up to {good[0].elevation:.0f}°. Run satpi gain again after that", "wait")
+    print()
+    return 0
+
+
+def yes_or_no(text: str) -> bool:
+    if text.lower() not in ("yes", "y", "no", "n"):
+        raise ValueError("please answer yes or no")
+    return text.lower().startswith("y")
 
 
 def ask(question: str, default: str = "", check=lambda text: text) -> Any:
@@ -506,11 +647,6 @@ def command_setup() -> int:
             raise ValueError("a key starts with satpi_")
         return text
 
-    def yes(text: str) -> bool:
-        if text.lower() not in ("yes", "y", "no", "n"):
-            raise ValueError("please answer yes or no")
-        return text.lower().startswith("y")
-
     def device(text: str) -> str:
         if text not in found:
             raise ValueError(f"not connected. Found: {', '.join(found)}")
@@ -527,7 +663,7 @@ def command_setup() -> int:
     antenna = ask("Antenna, e.g. V-dipole or QFH", old.antenna if old else "V-dipole")
     chosen = ask("Serial number of the RTL-SDR", old.device if old and old.device in found else found[0], device)
     print("\n  Bias-T puts 5 V on the antenna cable. Only say yes if your amplifier needs it.\n")
-    bias = ask("Bias-T", ("yes" if old.bias_t else "no") if old else "no", yes)
+    bias = ask("Bias-T", ("yes" if old.bias_t else "no") if old else "no", yes_or_no)
     config = Config(old.server if old else "https://satpi.org", station, key, lat, lon, alt, old.min_elevation if old else 15.0,
                     antenna, chosen, old.gain if old else 38.6, bias)
     print()
@@ -557,6 +693,7 @@ def main() -> int:
     commands = parser.add_subparsers(dest="command", required=True, metavar="COMMAND")
     for name, text in (("setup", "enter station ID, key and position"), ("status", "is everything working?"),
                        ("passes", "the next passes over this station"), ("test", "receive for 20 seconds, without upload"),
+                       ("noise", "interference here, for moving the antenna"), ("gain", "find the best gain"),
                        ("update", "install the latest version"), ("run", "receive every pass (started by systemd)")):
         commands.add_parser(name, help=text)
     parser.add_argument("--version", action="version", version=f"satpi {VERSION}")
@@ -567,7 +704,8 @@ def main() -> int:
         if command == "update":
             return command_update()
         config = load_config()
-        return {"run": run, "status": command_status, "passes": command_passes, "test": command_test}[command](config)
+        return {"run": run, "status": command_status, "passes": command_passes, "test": command_test,
+                "noise": command_noise, "gain": command_gain}[command](config)
     except Problem as e:
         print(f"Error: {e}", file=sys.stderr, flush=True)
         return 1

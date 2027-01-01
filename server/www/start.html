@@ -58,6 +58,11 @@ sudo systemctl start satpi
 satpi passes</pre>
 <p>That was it. From now on your station waits for the next pass by itself, also after a power cut. A few minutes after a pass your frames are in the picture on the <a href="./">start page</a>. Choose “Each station’s share” to see which parts came from you.</p>
 
+<h2>8. Tune it (when it runs)</h2>
+<pre>satpi noise
+satpi gain</pre>
+<p><code>satpi noise</code> shows once a second how strong the interference is. Move the antenna, unplug a power supply, watch the number: lower is better. <code>satpi gain</code> uses one good pass to compare the gains of your stick, switching every second, and tells you which one hears best. You only confirm. That needs 12 GB of free space for the recording, which is deleted afterwards.</p>
+
 <h2>If something does not work</h2>
 <h3>Ask the station</h3>
 <pre>satpi status</pre>
@@ -67,7 +72,7 @@ satpi passes</pre>
 <li>Wait for a pass that climbs above 40°. Low ones are hard for every station.</li>
 <li>Check both solder joints or plugs of the antenna.</li>
 <li>Move the antenna a few meters. Interference from a house often ends just around the corner.</li>
-<li><code>satpi test</code> reports overload? Lower <code>gain</code> in <code>~/satpi/station/config.ini</code>, for example from 38.6 to 28.0, and restart with <code>sudo systemctl restart satpi</code>.</li>
+<li><code>satpi test</code> reports overload? Let <code>satpi gain</code> find a better one, or lower <code>gain</code> in <code>~/satpi/station/config.ini</code>, for example from 38.6 to 28.0, and restart with <code>sudo systemctl restart satpi</code>.</li>
 </ul>
 <h3>Stuck?</h3>
 <p>Write to <a href="mailto:info@andreas-horvath.ch?subject=satpi%20help">info@andreas-horvath.ch</a> and include the output of <code>satpi status</code>. Never send your key.</p>
