@@ -1,0 +1,79 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Software: what runs on your Raspberry Pi</title>
+<meta name="description" content="The three programs of a satpi station, what happens before, during and after a satellite pass, all files and all commands.">
+<link rel="stylesheet" href="style.css?v=0">
+</head>
+<body>
+<header class="bar-top"><div class="top"><a class="name" href="./">satpi</a><nav aria-label="Pages"><a href="./">Pictures</a><a href="map.html">Live map</a><a href="how.html">How it works</a><a href="satellites.html">The satellites</a><a href="hardware.html">Hardware</a><a href="software.html" aria-current="page">Software</a><a href="about.html">About</a><a href="start.html">Start here</a></nav></div></header>
+<main class="more sub-page">
+<section>
+  <h1>What runs on your Raspberry Pi</h1>
+  <p class="intro">Three small programs, and nothing you have to look after. One listens, one decodes, one is the boss.</p>
+  <ol class="flow">
+   <li><b>Antenna and <span class="nb">RTL-SDR</span></b><span>The radio wave, as 2.4 million measurements a second</span></li>
+   <li><b><code>satpireceive</code></b><span>Sets frequency and gain of the stick and passes the measurements on: 4.8 MB every second</span></li>
+   <li><b><code>satpidecode</code></b><span>Finds the signal, corrects the errors and writes down the frames that are right: about 5 MB for a whole pass</span></li>
+   <li><b><code>satpi</code></b><span>Knows when a satellite comes, starts the other two, signs the frames and sends them</span></li>
+   <li><b>satpi.org</b><span>Merges the frames of all stations and makes the pictures</span></li>
+  </ol>
+ </section>
+
+ <section>
+  <h2>From one pass to the next</h2>
+  <ol class="long when">
+   <li><h3>Every 6 hours</h3><p><code>satpi</code> gets fresh orbit data from satpi.org, which gets them from CelesTrak. So CelesTrak has to answer one server and not hundreds of stations. Without internet, the last data are good for about two weeks.</p></li>
+   <li><h3>All the time</h3><p>From the orbit data and your position <code>satpi</code> calculates when the satellites rise and set, and how high they climb. Your exact position never leaves the Raspberry Pi for that. Then it sleeps until the next pass. There are no timers and no cron jobs, just one service that systemd starts with the computer and restarts if it ever stops.</p></li>
+   <li><h3>30 seconds before the satellite rises</h3><p><code>satpi</code> starts the receiver and the decoder and connects them directly. A pass makes more than 4 GB of raw data, but none of it is written to your SD card. Everything is decoded live.</p></li>
+   <li><h3>While it flies over</h3><p>The decoder follows the signal and adds one correct frame after the other to a file. Once a second it notes how strong the signal is.</p></li>
+   <li><h3>30 seconds after it has set</h3><p><code>satpi</code> signs the frames with the key of your station and sends them, together with a short report: signal strength, gain, antenna and the position rounded to about 10 km.</p></li>
+   <li><h3>If the internet is down</h3><p>The frames stay in a queue, and <code>satpi</code> tries again at least every 10 minutes. satpi.org accepts them for 7 days and adds them to the finished picture.</p></li>
+   <li><h3>A few minutes later</h3><p>satpi.org has checked the signature and every frame, merged them with those of the other stations and made the picture.</p></li>
+  </ol>
+ </section>
+
+ <section>
+  <h2>The commands</h2>
+  <table class="plain cmds"><thead><tr><th scope="col">Command</th><th scope="col">What it does</th></tr></thead><tbody>
+<tr><th scope="row"><code>satpi setup</code></th><td>Asks for position and antenna, makes the key and registers the station</td></tr>
+<tr><th scope="row"><code>satpi status</code></th><td>Checks service, radio, clock, orbit data and upload, and says what is wrong</td></tr>
+<tr><th scope="row"><code>satpi passes</code></th><td>Lists the next passes over your station</td></tr>
+<tr><th scope="row"><code>satpi test</code></th><td>Receives for 20 seconds, without upload</td></tr>
+<tr><th scope="row"><code>satpi noise</code></th><td>Shows the interference live, for finding a good place for the antenna</td></tr>
+<tr><th scope="row"><code>satpi gain</code></th><td>Uses one good pass to find the best gain</td></tr>
+<tr><th scope="row"><code>satpi update</code></th><td>Installs the latest version. Nothing updates itself behind your back</td></tr>
+<tr><th scope="row"><code>journalctl -u satpi</code></th><td>The full log</td></tr>
+<tr><th scope="row"><code>sudo systemctl restart satpi</code></th><td>Needed after you have changed the settings by hand</td></tr>
+</tbody></table>
+ </section>
+
+ <section>
+  <h2>The files</h2>
+  <p class="intro">Everything is in one folder, <code>~/satpi/station</code>:</p>
+  <table class="plain cmds"><thead><tr><th scope="col">File</th><th scope="col">What is in it</th></tr></thead><tbody>
+<tr><th scope="row"><code>satpi</code></th><td>The main program, one file of Python, short enough to read in an evening</td></tr>
+<tr><th scope="row"><code>src/</code></th><td>The source code of the receiver and the decoder, C++</td></tr>
+<tr><th scope="row"><code>bin/</code></th><td>The same two, compiled for your Raspberry Pi</td></tr>
+<tr><th scope="row"><code>measure.py</code></th><td>The calculations behind <code>satpi gain</code> and <code>satpi noise</code></td></tr>
+<tr><th scope="row"><code>config.ini</code></th><td>Your settings: station ID, position, lowest pass worth receiving, antenna, number of the stick, gain and bias-T</td></tr>
+<tr><th scope="row"><code>station.key</code></th><td>The private key of your station. Keep a copy, and never give it away</td></tr>
+<tr><th scope="row"><code>data/orbit.json</code></th><td>The orbit data</td></tr>
+<tr><th scope="row"><code>data/queue/</code></th><td>Frames waiting for the upload</td></tr>
+<tr><th scope="row"><code>data/sent/</code></th><td>Frames of the last 7 days that satpi.org has received</td></tr>
+</tbody></table>
+ </section>
+
+ <section class="duo">
+  <h2>Is that safe in my network?</h2>
+  <div class="text">
+   <p>I work in information security, so I asked myself the same question. The station only makes connections to the outside, encrypted and only to satpi.org, and to GitHub when you install or update it. It opens no port, so you do not have to change anything on your router. satpi.org cannot send commands to your station or log in to it.</p>
+   <p>The programs run as your normal user, not as root. Every upload is signed, so nobody else can send data in your name. And you do not have to believe me: <a href="https://github.com/HorvathAndreas/satpi/tree/main/station">read the source code</a>.</p>
+  </div>
+ </section>
+</main>
+<footer><div><p>satpi is a private, non-commercial project by Andreas Horvath, Switzerland: <a href="mailto:info@andreas-horvath.ch">info@andreas-horvath.ch</a>. It has no connection with the operators of the METEOR-M satellites. Do not rely on these pictures for your safety.</p><p>73 and clear skies. Or cloudy ones, they look better from above.</p></div></footer>
+</body>
+</html>

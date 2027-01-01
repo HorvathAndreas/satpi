@@ -8,7 +8,7 @@
 <link rel="stylesheet" href="style.css?v=0">
 </head>
 <body>
-<header class="bar-top"><div class="top"><a class="name" href="./">satpi</a><nav aria-label="Pages"><a href="./">Pictures</a><a href="map.html">Live map</a><a href="how.html">How it works</a><a href="satellites.html">The satellites</a><a href="hardware.html">Hardware</a><a href="about.html">About</a><a href="start.html" aria-current="page">Start here</a></nav></div></header>
+<header class="bar-top"><div class="top"><a class="name" href="./">satpi</a><nav aria-label="Pages"><a href="./">Pictures</a><a href="map.html">Live map</a><a href="how.html">How it works</a><a href="satellites.html">The satellites</a><a href="hardware.html">Hardware</a><a href="software.html">Software</a><a href="about.html">About</a><a href="start.html" aria-current="page">Start here</a></nav></div></header>
 <div class="page">
 <main>
 <h1>Start here</h1>
@@ -59,13 +59,13 @@ satpi gain</pre>
 <h2>If something does not work</h2>
 <h3>Ask the station</h3>
 <pre>satpi status</pre>
-<p>It checks radio, clock, orbit data, upload and your key, and says what is wrong. The full log is in <code>journalctl -u satpi</code>.</p>
+<p>It checks radio, clock, orbit data, upload and your key, and says what is wrong. The full log is in <code>journalctl -u satpi</code>. <a href="software.html">What the station does and when</a></p>
 <h3>No frames, although a satellite flew over</h3>
 <ul>
 <li>Wait for a pass that climbs above 40°. Low ones are hard for every station.</li>
 <li>Check both solder joints or plugs of the antenna.</li>
 <li>Move the antenna a few meters. Interference from a house often ends just around the corner.</li>
-<li><code>satpi test</code> reports overload? Let <code>satpi gain</code> find a better one, or lower <code>gain</code> in <code>~/satpi/station/config.ini</code>, for example from 38.6 to 28.0, and restart with <code>sudo systemctl restart satpi</code>.</li>
+<li><code>satpi test</code> reports overload? Let <code>satpi gain</code> find a better one, or lower <code>gain</code> in <code>~/satpi/station/config.ini</code>, for example from 33.8 to 28.0, and restart with <code>sudo systemctl restart satpi</code>.</li>
 </ul>
 <h3>Stuck?</h3>
 <p>Write to <a href="mailto:info@andreas-horvath.ch?subject=satpi%20help">info@andreas-horvath.ch</a> and include the output of <code>satpi status</code>. It contains no secrets. Never send the file <code>station.key</code>.</p>

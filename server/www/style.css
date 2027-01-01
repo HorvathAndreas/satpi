@@ -192,3 +192,12 @@ figure{margin:0}.wide{margin-top:2.5rem}.wide img,.split img{display:block;width
 @media (max-width:60rem){.long h3{margin-bottom:.5rem}}
 @media (max-width:34rem){.under span{white-space:normal}}
 #regions{max-width:none;display:flex;flex-wrap:wrap;margin-top:1.5rem}fieldset[hidden],#regions[hidden]{display:none}
+.cards.three{grid-template-columns:repeat(3,1fr)}
+.flow{list-style:none;margin:2.5rem 0 0;padding:0;display:grid;grid-template-columns:repeat(5,1fr);gap:2.25rem}
+.flow li{position:relative;background:var(--sea-2);padding:1.1rem 1.1rem 1.3rem}
+.flow li+li::before{content:"";position:absolute;left:-1.55rem;top:50%;width:.85rem;height:.85rem;border:solid var(--coast);border-width:3px 3px 0 0;transform:translateY(-50%) rotate(45deg)}
+.flow b{display:block;color:var(--coast);line-height:1.3}.flow li>span{display:block;margin-top:.5rem;font-size:1rem;line-height:1.45}
+.when h3::before{content:none}
+.cmds th[scope=row]{width:20rem}
+@media (max-width:60rem){.cards.three{grid-template-columns:1fr 1fr}.flow{grid-template-columns:1fr}.flow li+li::before{left:50%;top:-1.35rem;transform:translateX(-50%) rotate(135deg)}}
+@media (max-width:34rem){.cards.three{grid-template-columns:1fr}.cmds thead{display:none}.cmds tr{display:block;border-top:1px solid #2a3f74;padding:.7rem 0}.cmds th[scope=row],.cmds td{display:block;width:auto;border:0;padding:.1rem 0}}

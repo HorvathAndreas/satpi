@@ -22,6 +22,8 @@ Every frame of 1024 bytes carries a serial number and is protected by a
 Reed-Solomon code. Two stations that receive the same frame have exactly the same
 bytes. So the server only has to collect all numbers to fill the gaps.
 
+Step by step, with all commands and files: [satpi.org/software.html](https://satpi.org/software.html)
+
 ## Folders
 
 | Folder | Content |
