@@ -63,14 +63,39 @@ function open_(id,keep){
   if(!keep)$("pass").scrollIntoView()
  })
 }
-fetch("data/passes.json",{cache:"no-cache"}).then(function(r){return r.json()}).then(function(l){
- list_=l;if(!l.length){$("caption").textContent="No pass has been received yet.";$("latest").hidden=true;return}
+/* which part of the world? */
+function home_region(){
+ var z="";try{z=Intl.DateTimeFormat().resolvedOptions().timeZone||""}catch(e){}
+ var a=z.split("/")[0];
+ if(a==="America")return/Argentina|Sao_Paulo|Santiago|Punta|Bogota|Lima|Caracas|La_Paz|Asuncion|Montevideo|Guayaquil|Guyana|Paramaribo|Cayenne|Fortaleza|Recife|Bahia$|Belem|Manaus|Cuiaba|Campo_Grande|Porto_Velho|Boa_Vista|Rio_Branco|Maceio|Araguaina|Santarem|Noronha/.test(z)?"South America":"North America";
+ return{Europe:"Europe",Atlantic:/Bermuda/.test(z)?"North America":"Europe",Africa:"Africa",Asia:"Asia",Indian:"Asia",Australia:"Oceania",Pacific:"Oceania",Antarctica:"Antarctica"}[a]||""
+}
+function in_region(l,g){return g==="all"?l:l.filter(function(p){return(p.regions||[]).indexOf(g)>=0})}
+function best(l){
+ var recent=l.filter(function(p){return Date.now()-new Date(p.start)<864e5});
+ return(recent.length?recent:l.slice(0,1)).reduce(function(a,b){return b.frames>a.frames?b:a})
+}
+function latest(l){
+ var u=$("passes");u.textContent="";
  l.forEach(function(p){
   var li=el("li"),a=el("a"),i=el("img");a.href="#"+p.id;a.dataset.id=p.id;i.loading="lazy";i.alt="";i.src="passes/"+p.id+"/"+p.main+"-small.webp?"+p.version;
+  if(pass&&pass.id===p.id)a.setAttribute("aria-current","true");
   a.append(i,p.satellite,el("small",when(p.start,{day:"numeric",month:"short",hour:"2-digit",minute:"2-digit"})),el("small",p.complete+"%, "+(p.stations.length===1?p.stations[0]:p.stations.length+" stations")));
-  a.addEventListener("click",function(e){e.preventDefault();history.replaceState(null,"","#"+p.id);open_(p.id)});li.append(a);$("passes").append(li)});
- var wanted=l.find(function(p){return p.id===location.hash.slice(1)}),recent=l.filter(function(p){return Date.now()-new Date(p.start)<864e5}),best=(recent.length?recent:l.slice(0,1)).reduce(function(a,b){return b.frames>a.frames?b:a});
- return open_((wanted||best).id,true)
+  a.addEventListener("click",function(e){e.preventDefault();history.replaceState(null,"","#"+p.id);open_(p.id)});li.append(a);u.append(li)});
+ u.scrollLeft=0
+}
+fetch("data/passes.json",{cache:"no-cache"}).then(function(r){return r.json()}).then(function(l){
+ list_=l;if(!l.length){$("caption").textContent="No pass has been received yet.";$("latest").hidden=true;return}
+ var regions=[],g=home_region(),wanted=l.find(function(p){return p.id===location.hash.slice(1)});
+ l.forEach(function(p){(p.regions||[]).forEach(function(x){if(regions.indexOf(x)<0)regions.push(x)})});regions.sort();
+ try{g=localStorage.getItem("region")||g}catch(e){}
+ if(regions.indexOf(g)<0||wanted&&in_region([wanted],g).length===0)g="all";
+ $("regions").hidden=regions.length<2;
+ radios($("regions"),"g",[["all","Everywhere"]].concat(regions.map(function(x){return[x,x]})),g,function(v){
+  try{localStorage.setItem("region",v)}catch(e){}
+  latest(in_region(l,v))});
+ latest(in_region(l,g));
+ return open_((wanted||best(in_region(l,g))).id,true)
 }).catch(function(){$("caption").textContent="The pictures could not be loaded. Reload the page to try again."});
 
 fetch("data/stations.json",{cache:"no-cache"}).then(function(r){return r.json()}).then(function(s){if(s.length>2)$("join").textContent=s.length+" stations online. Yours could be the next."}).catch(function(){});

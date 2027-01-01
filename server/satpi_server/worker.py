@@ -26,10 +26,12 @@ from . import frames as fr
 from . import render
 from .files import read_json, write_json
 from .geo_map import GeoMap, MapError
+from .regions import region
 from .settings import DATA, INCOMING, ORBIT, PASSES, PUBLIC_DATA, PUBLIC_PASSES, REJECTED, STATIONS, STATS
 
 QUIET_SECONDS = int(os.environ.get("SATPI_QUIET_SECONDS", 60))              # render when no further upload arrived for this long
 JOIN = timedelta(seconds=60)    # uploads of the same pass overlap, or nearly so
+LONGEST = timedelta(minutes=25) # a longer strip would need too much memory. One station alone hears 16 minutes at most
 CLOCK_TOLERANCE = timedelta(minutes=5)
 LATEST = 300                    # passes in the public list
 KEEP_ALL = timedelta(days=30)   # after that only one compressed picture of a pass stays
@@ -58,14 +60,42 @@ def parse_time(text: str) -> datetime:
 
 # --- Uploads -----------------------------------------------------------------
 
-def find_pass(satellite: int, start: datetime, end: datetime) -> Optional[Path]:
-    """The pass this upload belongs to. Only the last days are searched."""
+def find_passes(satellite: int, start: datetime, end: datetime) -> List[Path]:
+    """The passes this upload belongs to, the best match first. It can close the gap between two of them."""
+    found = []
     for day in {start.date() - timedelta(days=1), start.date(), end.date()}:
         for path in PASSES.glob(f"{day:%Y-%m-%d}_*_M2-{satellite}/pass.json"):
             p = read_json(path)
-            if parse_time(p["start"]) - JOIN <= end and start <= parse_time(p["end"]) + JOIN:
-                return path.parent
-    return None
+            p_start, p_end = parse_time(p["start"]), parse_time(p["end"])
+            if p_start - JOIN <= end and start <= p_end + JOIN:
+                found.append((min(end, p_end) - max(start, p_start), path.parent, p_start, p_end))
+    fitting = []
+    for _, where, p_start, p_end in sorted(found, reverse=True):
+        if max(end, p_end) - min(start, p_start) <= LONGEST:
+            fitting.append(where)
+            start, end = min(start, p_start), max(end, p_end)
+    return fitting
+
+
+def add_frames(where: Path, info: Dict[str, Any], station: str, frames: Dict[int, bytes], report: Dict[str, Any]) -> None:
+    own = where / f"{station}.cadu"
+    if own.exists():                                    # second upload of the same pass
+        frames = {**fr.parse(own.read_bytes()), **frames}
+    own.write_bytes(b"".join(frames[n] for n in fr.in_order(frames)))
+    info["stations"][station] = {"frames": len(frames), "report": report}
+
+
+def absorb(where: Path, info: Dict[str, Any], other: Path) -> None:
+    """Two passes turned out to be one: move everything from *other* to *where*."""
+    old = read_json(other / "pass.json")
+    for station, s in old["stations"].items():
+        add_frames(where, info, station, fr.parse((other / f"{station}.cadu").read_bytes()), s["report"])
+    info["start"], info["end"] = min(info["start"], old["start"]), max(info["end"], old["end"])
+    info["changed"] = time.time()
+    write_json(where / "pass.json", info)
+    shutil.rmtree(other)
+    shutil.rmtree(PUBLIC_PASSES / old["id"], ignore_errors=True)
+    log.info("%s is now a part of %s", old["id"], info["id"])
 
 
 def count(station: str, upload: Dict[str, Any], frames: int, error: str = "") -> None:
@@ -97,22 +127,25 @@ def take(upload: Dict[str, Any], data: bytes) -> None:
     if times[0] < declared[0] - CLOCK_TOLERANCE or times[1] > declared[1] + CLOCK_TOLERANCE:
         raise fr.FrameError(f"the picture was taken at {iso(times[0])}, outside of the pass. Is the clock of the station right?")
 
-    where = find_pass(satellite, *times)
-    if where is None:
-        where = PASSES / f"{times[0]:%Y-%m-%d_%H%M}_M2-{satellite}"
-        where.mkdir(parents=True)
-        info = {"id": where.name, "satellite": satellite, "start": iso(times[0]), "end": iso(times[1]), "stations": {}}
-    else:
+    known = find_passes(satellite, *times)
+    if known:
+        where = known[0]
         info = read_json(where / "pass.json")
         info["start"] = iso(min(times[0], parse_time(info["start"])))
         info["end"] = iso(max(times[1], parse_time(info["end"])))
-    own = where / f"{station}.cadu"
-    if own.exists():                                    # second upload of the same pass
-        frames = {**fr.parse(own.read_bytes()), **frames}
-    own.write_bytes(b"".join(frames[n] for n in fr.in_order(frames)))
-    info["stations"][station] = {"frames": len(frames), "report": upload["report"]}
+    else:
+        where = PASSES / f"{times[0]:%Y-%m-%d_%H%M}_M2-{satellite}"
+        number = 1
+        while where.exists():                           # two strips can start in the same minute
+            number += 1
+            where = PASSES / f"{times[0]:%Y-%m-%d_%H%M}-{number}_M2-{satellite}"
+        where.mkdir(parents=True)
+        info = {"id": where.name, "satellite": satellite, "start": iso(times[0]), "end": iso(times[1]), "stations": {}}
+    add_frames(where, info, station, frames, upload["report"])
     info["changed"] = time.time()
     write_json(where / "pass.json", info)
+    for other in known[1:]:
+        absorb(where, info, other)
     count(station, upload, len(frames))
     log.info("%s: %d frames for %s", station, len(frames), info["id"])
 
@@ -290,7 +323,9 @@ def public_lists() -> None:
         p = read_json(path)
         if p.get("main"):
             passes.append({"id": p["id"], "satellite": f"METEOR-M N2-{p['satellite']}", "start": p["start"], "main": p["main"],
-                           "frames": p["frames"], "complete": p["complete"], "stations": sorted(p["stations"]), "version": p["version"]})
+                           "frames": p["frames"], "complete": p["complete"], "stations": sorted(p["stations"]),
+                           "regions": sorted({region(s["report"]["lat"], s["report"]["lon"]) for s in p["stations"].values() if "lat" in s["report"]}),
+                           "version": p["version"]})
         if len(passes) == LATEST:
             break
     write_json(PUBLIC_DATA / "passes.json", passes)
