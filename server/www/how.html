@@ -17,7 +17,7 @@
 7c d6 e4 4b 6f 02 2c ae e6 47 92 22 11 36 b0 d8 c4 9c 1c fd 08 3f f0 2f …</span>
 <span class="f7">… f9 79 0e 38 74 34 dd 3c 2c 99 fb 78 cb 1c 93 99</span></pre>
   <dl class="fields">
-   <div><dt class="f1">1a cf fc 1d</dt><dd><b>Start mark.</b> Every frame begins with these four bytes. The decoder searches the stream for them, and then it knows where the frame starts.</dd></div>
+   <div><dt class="f1">1a cf fc 1d</dt><dd><b>Start mark.</b> Every frame begins with these four bytes. They do not spell anything, but they are not random either. This pattern of 32 ones and zeros was picked because it is hard to mistake: shift it by even one bit and it no longer fits itself. So the decoder finds the exact start, even in a noisy signal. It is an international standard for spacecraft.</dd></div>
    <div><dt class="f2">40 05</dt><dd><b>Channel number.</b> One radio signal can carry up to 64 separate streams of data, like lanes on a road. They are called virtual channels. METEOR-M sends its pictures on number 5. Number 63 is reserved for empty frames, which fill the time when there is nothing to send. satpi only needs number 5 and ignores the rest.</dd></div>
    <div><dt class="f3">5b 40 74</dt><dd><b>Serial number.</b> This is frame 5,980,276, the next one is 5,980,277. Two stations that missed different numbers can help each other out.</dd></div>
    <div><dt class="f4">00 00 00</dt><dd><b>Reserved.</b> Empty in this frame.</dd></div>
