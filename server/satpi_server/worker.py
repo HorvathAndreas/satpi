@@ -38,6 +38,7 @@ MIN_FREE_BYTES = 80e9           # the disk is shared with other web sites: below
 LATE_UPLOADS = timedelta(days=8)        # the api accepts uploads for 7 days, so until then the frames are needed
 PREVIEW_WIDTH = 1400
 THUMB_WIDTH = 320
+DARK, MIN_LIT = 40, 0.1         # a daylight picture is only shown if a tenth of it is brighter than this
 MAP_LAYERS = ["coast", "borders", "capitals", "metropolises"]
 MAP_COLORS = {"coast": (255, 216, 74), "borders": (255, 154, 60), "capitals": (255, 59, 48),
               "metropolises": (255, 255, 255), "text": (255, 255, 255)}
@@ -196,6 +197,8 @@ def publish(where: Path) -> None:
             product = render.PRODUCTS[name]
             valid = np.logical_and.reduce([source.valid(c) for c in product.channels])
             pixels = product.render(source)
+            if name == "day" and (pixels.max(axis=-1)[valid] > DARK).mean() < MIN_LIT:
+                continue                                # night, nothing to see
             if turn:
                 pixels = pixels[::-1, ::-1]
             image = geo.draw(Image.fromarray(np.ascontiguousarray(pixels)), MAP_LAYERS, MAP_COLORS, TEXT_SIZE, turn, valid)
