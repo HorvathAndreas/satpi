@@ -153,3 +153,6 @@ footer p{max-width:40em}
  .shop thead{display:none}.shop tr{display:block;border-top:1px solid #2a3f74;padding:.7rem 0}
  .shop th[scope=row],.shop td,.shop td:last-child{display:block;width:auto;border:0;padding:.1rem 0}.shop td br{display:none}.shop td a{margin-right:1rem}
 }
+#about p{color:#dfe6f3;max-width:38em}#about p+p{margin-top:1rem}
+.top nav a{white-space:nowrap}
+@media (max-width:480px){.top{flex-wrap:wrap;gap:.4rem 1rem}.top nav{gap:1rem}}
