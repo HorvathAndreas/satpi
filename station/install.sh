@@ -26,7 +26,7 @@ printf 'blacklist %s\n' dvb_usb_rtl28xxu rtl2832 rtl2830 | sudo tee /etc/modprob
 sudo modprobe -r dvb_usb_rtl28xxu 2>/dev/null || true
 sudo usermod -aG plugdev "$USER"
 sudo udevadm control --reload-rules
-sudo udevadm trigger
+sudo udevadm trigger --subsystem-match=usb
 
 step "4/4  Service"
 sudo tee /etc/systemd/system/satpi.service >/dev/null <<UNIT
