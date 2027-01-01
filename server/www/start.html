@@ -15,10 +15,11 @@
 <p class="lede">In one afternoon you build a station that catches weather satellites by itself. Your station only listens. The pictures are made on satpi.org, from your frames and those of everybody else.</p>
 
 <h2>1. Get the parts</h2>
-<p>All of it new costs about 180 to 230 US dollars without the amplifier (end of 2026), the box and the outdoor cable included. You also need WLAN or LAN at the place of the station.</p>
+<p>All of it new costs about 180 to 230 US dollars without the amplifier and the RTC battery (end of 2026), the box and the outdoor cable included. You also need WLAN or LAN at the place of the station.</p>
 <table class="shop"><thead><tr><th scope="col">Part</th><th scope="col">What to look for</th><th scope="col">Where</th></tr></thead><tbody>
 <tr><th scope="row">Raspberry Pi 5</th><td>2 GB of memory are enough</td><td><a href="https://www.amazon.de/s?k=Raspberry+Pi+5+2GB" target="_blank" rel="noopener">Amazon</a><br><a href="https://www.aliexpress.com/w/wholesale-raspberry-pi-5-2gb.html" target="_blank" rel="noopener">AliExpress</a></td></tr>
 <tr><th scope="row">Cooler with fan</th><td>The Active Cooler made for the Raspberry Pi 5, heat sink and fan in one. In a closed box it needs it. Many PoE HATs bring their own fan</td><td><a href="https://www.amazon.de/s?k=Raspberry+Pi+5+Active+Cooler" target="_blank" rel="noopener">Amazon</a><br><a href="https://www.aliexpress.com/w/wholesale-raspberry-pi-5-active-cooler.html" target="_blank" rel="noopener">AliExpress</a></td></tr>
+<tr><th scope="row">RTC battery</th><td>Optional. Keeps the clock of the Raspberry Pi 5 running during a power cut. Take the original one, a rechargeable ML-2020 with plug</td><td><a href="https://www.amazon.de/s?k=Raspberry+Pi+5+RTC+Battery+ML2020" target="_blank" rel="noopener">Amazon</a><br><a href="https://www.aliexpress.com/w/wholesale-raspberry-pi-5-rtc-battery.html" target="_blank" rel="noopener">AliExpress</a></td></tr>
 <tr><th scope="row">SD card</th><td>16 GB or more, a known brand</td><td><a href="https://www.amazon.de/s?k=microSD+32GB+A1" target="_blank" rel="noopener">Amazon</a><br><a href="https://www.aliexpress.com/w/wholesale-microsd-32gb-a1.html" target="_blank" rel="noopener">AliExpress</a></td></tr>
 <tr><th scope="row">RTL-SDR stick</th><td>Almost any with the RTL2832U chip. I recommend the V4 of the brand RTL-SDR Blog, here as a set with a telescopic dipole</td><td><a href="https://www.amazon.de/dp/B0CD7558GT" target="_blank" rel="noopener">Amazon</a><br><a href="https://www.aliexpress.com/store/1101427871" target="_blank" rel="noopener">AliExpress</a> (shop of the maker)</td></tr>
 <tr><th scope="row">V-dipole</th><td>In the set above. Or this board with two telescopic rods, pulled out to 53 cm</td><td><a href="https://www.amazon.de/dp/B0DTGPMZS8" target="_blank" rel="noopener">Amazon</a><br><a href="https://www.aliexpress.com/w/wholesale-v-dipole-antenna-137mhz-sma.html" target="_blank" rel="noopener">AliExpress</a></td></tr>
@@ -49,7 +50,10 @@
 <h2>4. Install satpi</h2>
 <pre>curl -fo install.sh https://satpi.org/install
 bash install.sh</pre>
-<p>This takes a few minutes. Then restart once with <code>sudo reboot</code> and log in again.</p>
+<p>This takes a few minutes.</p>
+<p>Only if you have the ML-2020 RTC battery: switch on its charging, which is off by default. Never do this with a normal CR2032 cell, it cannot be charged.</p>
+<pre>echo 'dtparam=rtc_bbat_vchg=3000000' | sudo tee -a /boot/firmware/config.txt</pre>
+<p>Then restart once with <code>sudo reboot</code> and log in again.</p>
 
 <h2>5. Introduce your station</h2>
 <pre>satpi setup</pre>
