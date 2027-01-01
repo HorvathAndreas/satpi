@@ -146,3 +146,10 @@ footer p{max-width:40em}
 .sub{margin-top:2.75rem;font-size:1.35rem}
 .steps{display:grid;grid-template-columns:repeat(auto-fit,minmax(19rem,1fr));gap:1.1rem 2.5rem;margin:1.1rem 0 0;padding-left:1.4rem}
 .steps li{padding-left:.3rem;color:#dfe6f3}.steps b{color:#fff}.steps li::marker{color:#ffd84a;font-weight:600}
+.shop{margin-top:1.25rem;font-family:"Familjen Grotesk",sans-serif;font-size:1rem;line-height:1.45}
+.shop th[scope=row]{color:#fff;font-weight:600;border-top:1px solid #2a3f74;padding:.65rem .8rem .65rem 0;width:11rem}
+.shop th,.shop td{vertical-align:top}.shop td:last-child{width:8rem;padding-right:0}
+@media (max-width:620px){
+ .shop thead{display:none}.shop tr{display:block;border-top:1px solid #2a3f74;padding:.7rem 0}
+ .shop th[scope=row],.shop td,.shop td:last-child{display:block;width:auto;border:0;padding:.1rem 0}.shop td br{display:none}.shop td a{margin-right:1rem}
+}
