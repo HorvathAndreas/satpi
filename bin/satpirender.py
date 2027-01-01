@@ -34,7 +34,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "lib"))
 from geo_map import GeoMap, MapError
 from read_config import ConfigError, read_config
 
-VERSION = "1.3.0"
+VERSION = "1.3.1"
 
 # --- Frame and packet layout -------------------------------------------------
 
@@ -569,6 +569,8 @@ def parse_args() -> argparse.Namespace:
                    help=f"close gaps of up to {MAX_GAP_LINES} lines from the lines above and below")
     g = p.add_argument_group("map")
     g.add_argument("--tle", metavar="FILE", help="orbit data; colors the sea in ircolor, needed for --overlay")
+    g.add_argument("--satellite", type=int, choices=(3, 4), default=0,
+                   help="3 = METEOR-M N2-3, 4 = N2-4; only used if the data do not say it")
     g.add_argument("--overlay", type=parse_overlay, metavar="LIST",
                    help="also write <name>_map.png with: " + ", ".join(LAYERS))
     what = {"coast": "coastlines and lakes", "borders": "borders", "capitals": "markers of the capitals",
@@ -597,8 +599,10 @@ def parse_args() -> argparse.Namespace:
 
 def make_map(args: argparse.Namespace, ui: Ui, channels: Channels, height: int) -> Optional[GeoMap]:
     """Calculate the position of the image. Without it the plain images are still rendered."""
+    # A few frames may not contain the telemetry that names the satellite
+    satellite = channels.satellite or args.satellite
     try:
-        geo = GeoMap(channels.satellite, args.tle, channels.block_lines, channels.block_seconds, height, COLUMNS)
+        geo = GeoMap(satellite, args.tle, channels.block_lines, channels.block_seconds, height, COLUMNS)
     except MapError as e:
         ui.line(ui.paint("31", f"  No map: {e}"))
         return None

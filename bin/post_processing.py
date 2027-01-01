@@ -25,6 +25,7 @@ import argparse
 import json
 import logging
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -403,6 +404,10 @@ def _run_satpirender(
     tle_file = config.get("paths", {}).get("tle_file")
     if tle_file:
         cmd += ["--tle", tle_file]
+    # Needed for the map if only a few frames were received
+    satellite = re.fullmatch(r"METEOR-M.*[ -]([34])", str(reception_payload.get("satellite", "")).strip())
+    if satellite:
+        cmd += ["--satellite", satellite.group(1)]
     if cfg.get("overlay"):
         cmd += ["--overlay", cfg["overlay"]]
         for key, value in cfg.get("style", {}).items():

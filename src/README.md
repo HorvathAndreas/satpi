@@ -108,8 +108,9 @@ There is no fallback to other programs: if one is missing or does not start, the
 With orbit data (`--tle`) the sea and large lakes are blue in `ircolor`. `--overlay` writes a second copy of
 every image, `<name>_map.png`, with coastlines (`coast`), `borders`, `capitals` and `metropolises` (other cities of
 more than 1 million inhabitants, without suburbs, and Zurich). The satellite is recognized from its
-telemetry; the position comes from the time stamps in the data and the orbit data, and fits to about 1 km. The
-orbit data should be less than 10 days away from the pass. Map data: Natural Earth (public domain),
+telemetry. If only a few frames were received, these may be missing; then `--satellite 3` or `--satellite 4` names it
+(satpi does that by itself). The position comes from the time stamps in the data and the orbit data, and fits
+to about 1 km. The orbit data should be less than 10 days away from the pass. Map data: Natural Earth (public domain),
 `lib/data/map.npz`.
 
 `--config config/config.ini` takes all settings of `[render]` and the orbit data from the config file. Options
