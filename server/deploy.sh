@@ -17,10 +17,8 @@ cp -r "$here"/www/. "$root/httpdocs/"
 cp "$here/../station/install.sh" "$root/httpdocs/install"      # web servers often block files ending in .sh
 
 cd "$root/satpi"
-if [[ ! -d venv/conda-meta ]]; then                            # not made by python.sh
-    [[ -x venv/bin/python ]] || python3 -m venv venv
-    venv/bin/pip install --quiet --disable-pip-version-check -r requirements.txt
-fi
+[[ -x venv/bin/python ]] || python3 -m venv venv
+venv/bin/python -m pip install --quiet --disable-pip-version-check --no-cache-dir -r requirements.txt
 [[ -s $root/httpdocs/data/orbit.json ]] || venv/bin/python -m satpi_server.orbit
 venv/bin/python -m satpi_server.worker
 echo "satpi server installed in $root"

@@ -7,9 +7,23 @@ user. Nothing runs as root.
     ROOT/satpi/       satpi_server, requirements.txt, venv
     ROOT/data/        keys, uploads, frames. Not reachable from outside
 
-`deploy.sh` copies everything to the right place. Run it again after every change:
+`deploy.sh` copies everything to the right place. After that, this gets the newest
+version from GitHub:
 
-    bash server/deploy.sh /var/www/vhosts/satpi.org
+    bash ROOT/satpi/update.sh ROOT
+
+### Scheduled tasks without Python (Plesk)
+
+Plesk runs the tasks of a web space in a restricted environment (chroot): `/` is
+ROOT, and there is no Python. That is good, because the worker reads what strangers
+upload. Before the first `update.sh /` put there
+
+    satpi/update.sh
+    satpi/ca.pem      root certificates, for example cacert.pem of certifi
+    satpi/lib/        libpthread.so.0 libdl.so.2 librt.so.1 libutil.so.1
+                      libstdc++.so.6 libgcc_s.so.1 of the same Linux version
+
+Then `python.sh` installs a separate Python into `satpi/`. ROOT is `/` in the tasks.
 
 ## Scheduled tasks
 
