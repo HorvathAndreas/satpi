@@ -1,0 +1,77 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Start here: build a satpi station</title>
+<meta name="description" content="From an empty SD card to your first weather satellite frames on satpi.org: parts, antenna, software and troubleshooting.">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div class="page">
+<header class="top"><a class="name" href="./">satpi</a><nav aria-label="Page"><a href="./">Pictures</a><a href="./#live-map">Live map</a></nav></header>
+<main>
+<h1>Start here</h1>
+<p class="lede">In one afternoon you build a station that catches weather satellites by itself. Your station only listens. The pictures are made on satpi.org, from your frames and those of everybody else.</p>
+
+<h2>1. Ask for a station ID</h2>
+<p>Every station gets its own ID, for example CH-003: your country and a number. With it comes a secret key, so that nobody else can send data in your name.</p>
+<div class="acts"><a class="btn" href="mailto:info@andreas-horvath.ch?subject=satpi%20station%20ID&amp;body=Hi%20Andreas%2C%0A%0AI%20would%20like%20to%20run%20a%20satpi%20station.%0A%0ACountry%3A%20%0ANearest%20town%3A%20%0AAntenna%20%28if%20you%20know%20already%29%3A%20%0A">Ask for an ID by mail</a></div>
+<p>I answer by hand, so give me a day or two. You can build everything else in the meantime.</p>
+
+<h2>2. Get the parts</h2>
+<ul>
+<li><b>Raspberry Pi 5</b> with its power supply and an SD card of 16 GB or more. The two stations so far run on this model.</li>
+<li><b>RTL-SDR Blog V4</b>, a USB stick that receives radio.</li>
+<li><b>Antenna</b>: two metal rods of 53 cm each and a cable with an SMA plug. Telescopic rods from an RTL-SDR antenna kit work too.</li>
+<li><b>Optional</b>: a filtered amplifier for 137 MHz, such as the SAWbird NOAA. Try without it first.</li>
+</ul>
+
+<h2>3. Put up the antenna</h2>
+<img src="img/station-v-dipole.webp" alt="Two rods forming a V on a small board, clamped to a pole">
+<p>Spread the two rods to a V of 120° and mount it level with the ground, with the open side to the north or south. One rod goes to the core of the cable, the other one to its shield.</p>
+<ul>
+<li>The more open sky, the better. A balcony works, a roof or garden is better.</li>
+<li>Keep away from solar inverters, LED lamps, screens and cheap chargers. They are often noisy at this frequency.</li>
+<li>A short cable between antenna and stick loses less signal.</li>
+</ul>
+<div class="warn"><p>Stay well away from power lines, secure yourself when you work at height, and take the antenna down or disconnect it in a thunderstorm. Use a ready-made power supply and keep it dry. Mains wiring inside a box is work for an electrician.</p></div>
+
+<h2>4. Prepare the SD card</h2>
+<p>Install <a href="https://www.raspberrypi.com/software/">Raspberry Pi Imager</a> on your computer. Choose your model and <b>Raspberry Pi OS Lite (64-bit)</b>. In the settings, enter a host name, a user name with password and your WLAN, and switch on SSH. Write the card, put it into the Raspberry Pi, plug in the RTL-SDR stick and switch it on.</p>
+<p>After a few minutes, log in from your computer with the names you chose:</p>
+<pre>ssh yourname@yourhost.local</pre>
+
+<h2>5. Install satpi</h2>
+<pre>curl -fo install.sh https://satpi.org/install
+bash install.sh</pre>
+<p>This takes a few minutes. Then restart once with <code>sudo reboot</code> and log in again.</p>
+
+<h2>6. Enter your ID</h2>
+<pre>satpi setup</pre>
+<p>It asks for station ID, key, position and antenna, and checks them with satpi.org right away. Your exact position stays on your Raspberry Pi. satpi.org only gets it rounded to about 10 km.</p>
+<div class="warn"><p>Only switch on the bias-T if your amplifier needs it. It puts 5 V on the antenna cable, which can damage other equipment.</p></div>
+
+<h2>7. Listen</h2>
+<pre>satpi test
+sudo systemctl start satpi
+satpi passes</pre>
+<p>That was it. From now on your station waits for the next pass by itself, also after a power cut. A few minutes after a pass your frames are in the picture on the <a href="./">start page</a>. Choose “Each station’s share” to see which parts came from you.</p>
+
+<h2>If something does not work</h2>
+<h3>Ask the station</h3>
+<pre>satpi status</pre>
+<p>It checks radio, clock, orbit data, upload and your key, and says what is wrong. The full log is in <code>journalctl -u satpi</code>.</p>
+<h3>No frames, although a satellite flew over</h3>
+<ul>
+<li>Wait for a pass that climbs above 40°. Low ones are hard for every station.</li>
+<li>Check both solder joints or plugs of the antenna.</li>
+<li>Move the antenna a few meters. Interference from a house often ends just around the corner.</li>
+<li><code>satpi test</code> reports overload? Lower <code>gain</code> in <code>~/satpi/station/config.ini</code>, for example from 38.6 to 28.0, and restart with <code>sudo systemctl restart satpi</code>.</li>
+</ul>
+<h3>Stuck?</h3>
+<p>Write to <a href="mailto:info@andreas-horvath.ch?subject=satpi%20help">info@andreas-horvath.ch</a> and include the output of <code>satpi status</code>. Never send your key.</p>
+</main>
+</div>
+</body>
+</html>

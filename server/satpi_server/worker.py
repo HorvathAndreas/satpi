@@ -1,0 +1,271 @@
+"""satpi server: turn uploads into pictures
+
+Runs once a minute:  python -m satpi_server.worker
+Checks every new upload, adds it to its pass and renders every pass that has
+changed. Only one worker runs at a time.
+
+Author: Andreas Horvath
+"""
+
+from __future__ import annotations
+
+import fcntl
+import logging
+import os
+import shutil
+import time
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+import numpy as np
+from PIL import Image
+
+from . import frames as fr
+from . import render
+from .files import read_json, write_json
+from .geo_map import GeoMap, MapError
+from .settings import DATA, INCOMING, ORBIT, PASSES, PUBLIC_DATA, PUBLIC_PASSES, REJECTED, STATIONS, STATS
+
+QUIET_SECONDS = int(os.environ.get("SATPI_QUIET_SECONDS", 60))              # render when no further upload arrived for this long
+JOIN = timedelta(seconds=60)    # uploads of the same pass overlap, or nearly so
+CLOCK_TOLERANCE = timedelta(minutes=5)
+LATEST = 60                     # passes in the public list
+PREVIEW_WIDTH = 1400
+THUMB_WIDTH = 320
+MAP_LAYERS = ["coast", "borders", "capitals", "metropolises"]
+MAP_COLORS = {"coast": (255, 216, 74), "borders": (255, 154, 60), "capitals": (255, 59, 48),
+              "metropolises": (255, 255, 255), "text": (255, 255, 255)}
+TEXT_SIZE = 25
+BACKGROUND = (11, 27, 64)       # color of the web site, for gaps in the previews
+
+log = logging.getLogger("satpi")
+
+
+def iso(t: datetime) -> str:
+    return f"{t.astimezone(timezone.utc):%Y-%m-%dT%H:%M:%SZ}"
+
+
+def parse_time(text: str) -> datetime:
+    return datetime.strptime(text, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+
+
+# --- Uploads -----------------------------------------------------------------
+
+def find_pass(satellite: int, start: datetime, end: datetime) -> Optional[Path]:
+    """The pass this upload belongs to. Only the last days are searched."""
+    for day in {start.date() - timedelta(days=1), start.date(), end.date()}:
+        for path in PASSES.glob(f"{day:%Y-%m-%d}_*_M2-{satellite}/pass.json"):
+            p = read_json(path)
+            if parse_time(p["start"]) - JOIN <= end and start <= parse_time(p["end"]) + JOIN:
+                return path.parent
+    return None
+
+
+def count(station: str, upload: Dict[str, Any], frames: int, error: str = "") -> None:
+    path = STATS / f"{station}.json"
+    stats = read_json(path, {"frames": 0, "passes": 0, "empty": 0})
+    stats["last"] = upload["received"]
+    stats["frames"] += frames
+    stats["passes" if frames else "empty"] += 1
+    stats["error"] = error
+    for name in ("lat", "lon", "antenna", "version"):
+        if name in upload["report"]:
+            stats[name] = upload["report"][name]
+    write_json(path, stats)
+
+
+def take(upload: Dict[str, Any], data: bytes) -> None:
+    station, satellite = upload["station"], upload["satellite"]
+    frames = fr.parse(data)
+    if not frames:
+        log.info("%s heard nothing of M2-%d", station, satellite)
+        count(station, upload, 0)
+        return
+    packets = fr.packets(frames)
+    seen = fr.satellite_of(packets)
+    if seen and seen != satellite:
+        raise fr.FrameError(f"the frames come from M2-{seen}, not from M2-{satellite}")
+    declared = parse_time(upload["start"]), parse_time(upload["end"])
+    times = fr.time_range(packets) or declared
+    if times[0] < declared[0] - CLOCK_TOLERANCE or times[1] > declared[1] + CLOCK_TOLERANCE:
+        raise fr.FrameError(f"the picture was taken at {iso(times[0])}, outside of the pass. Is the clock of the station right?")
+
+    where = find_pass(satellite, *times)
+    if where is None:
+        where = PASSES / f"{times[0]:%Y-%m-%d_%H%M}_M2-{satellite}"
+        where.mkdir(parents=True)
+        info = {"id": where.name, "satellite": satellite, "start": iso(times[0]), "end": iso(times[1]), "stations": {}}
+    else:
+        info = read_json(where / "pass.json")
+        info["start"] = iso(min(times[0], parse_time(info["start"])))
+        info["end"] = iso(max(times[1], parse_time(info["end"])))
+    own = where / f"{station}.cadu"
+    if own.exists():                                    # second upload of the same pass
+        frames = {**fr.parse(own.read_bytes()), **frames}
+    own.write_bytes(b"".join(frames[n] for n in fr.in_order(frames)))
+    info["stations"][station] = {"frames": len(frames), "report": upload["report"]}
+    info["changed"] = time.time()
+    write_json(where / "pass.json", info)
+    count(station, upload, len(frames))
+    log.info("%s: %d frames for %s", station, len(frames), info["id"])
+
+
+def ingest() -> None:
+    for path in sorted(INCOMING.glob("*.json"), key=lambda p: p.stat().st_mtime):
+        cadu = path.with_suffix(".cadu")
+        upload = read_json(path)
+        try:
+            take(upload, cadu.read_bytes())
+        except fr.FrameError as e:
+            log.warning("%s: upload refused, %s", upload["station"], e)
+            count(upload["station"], upload, 0, str(e))
+            REJECTED.mkdir(parents=True, exist_ok=True)
+            shutil.move(cadu, REJECTED / cadu.name)
+            shutil.move(path, REJECTED / path.name)
+            continue
+        cadu.unlink()
+        path.unlink()
+
+
+# --- Pictures ----------------------------------------------------------------
+
+def received(packets: List[bytes], channels: render.Channels, wanted: Tuple[int, ...]) -> np.ndarray:
+    """Strips x 14: did these packets contain all *wanted* channels at this place?"""
+    height = max(channels.line_of.values()) + 1
+    have = np.zeros((len(wanted), height, 14), bool)
+    for place in filter(None, map(fr.place_of, packets)):
+        if place.channel in wanted and place.stamp in channels.line_of:
+            have[wanted.index(place.channel), channels.line_of[place.stamp], place.block // 14] = True
+    return have.all(axis=0)
+
+
+def as_hex(cells: np.ndarray) -> str:
+    """Row by row, 14 bits padded to 16: four hex digits per strip."""
+    return np.packbits(np.pad(cells, ((0, 0), (0, 2))), axis=1).tobytes().hex()
+
+
+def save_picture(image: Image.Image, valid: np.ndarray, where: Path, name: str) -> Dict[str, str]:
+    full, preview = f"{name}.jpg", f"{name}.webp"
+    image.save(where / full, quality=88, optimize=True)
+    pixels = np.array(image)
+    pixels[~valid] = BACKGROUND
+    small = Image.fromarray(pixels)
+    small = small.resize((PREVIEW_WIDTH, round(image.height * PREVIEW_WIDTH / image.width)), Image.LANCZOS)
+    small.save(where / preview, quality=72, method=4)
+    small.reduce(PREVIEW_WIDTH // THUMB_WIDTH).save(where / f"{name}-small.webp", quality=70, method=4)
+    return {"full": full, "preview": preview}
+
+
+def publish(where: Path) -> None:
+    started = time.monotonic()
+    info = read_json(where / "pass.json")
+    names = sorted(info["stations"])
+    own = [fr.parse((where / f"{n}.cadu").read_bytes()) for n in names]
+    merged, conflicts = fr.merge(own)
+    if conflicts:
+        log.warning("%s: %d frames differ between stations", info["id"], conflicts)
+    packets = fr.packets(merged)
+    channels = render.read_channels(packets)
+    orbit = {s["number"]: (s["l1"], s["l2"]) for s in read_json(ORBIT)["satellites"]}
+    public = {"id": info["id"], "satellite": f"METEOR-M N2-{info['satellite']}", "start": info["start"], "end": info["end"],
+              "frames": len(merged), "stations": [], "pictures": []}
+    shared = [sum(n in o for o in own) for n in merged]
+    only = {n: sum(1 for number, k in zip(merged, shared) if k == 1 and number in o) for n, o in zip(names, own)}
+    public["shared"] = sum(k > 1 for k in shared)
+    for n in names:
+        public["stations"].append({"id": n, "frames": info["stations"][n]["frames"], "only": only[n]})
+
+    if channels.pixels:
+        geo = GeoMap(info["satellite"], orbit[info["satellite"]], channels.block_lines, channels.block_seconds,
+                     next(iter(channels.pixels.values())).shape[0], render.COLUMNS)
+        turn = geo.northbound
+        source = render.Source(channels, geo.sea() if 4 in channels.pixels else None)
+        part = PUBLIC_PASSES / f".{info['id']}.part"
+        shutil.rmtree(part, ignore_errors=True)
+        part.mkdir(parents=True)
+        products = render.possible(source)
+        for name in products:
+            product = render.PRODUCTS[name]
+            valid = np.logical_and.reduce([source.valid(c) for c in product.channels])
+            pixels = product.render(source)
+            if turn:
+                pixels = pixels[::-1, ::-1]
+            image = geo.draw(Image.fromarray(np.ascontiguousarray(pixels)), MAP_LAYERS, MAP_COLORS, TEXT_SIZE, turn, valid)
+            shown = valid[::-1, ::-1] if turn else valid
+            public["pictures"].append({"name": name, "title": product.title, "width": image.width, "height": image.height,
+                                       **save_picture(image, shown, part, name)})
+        if products:
+            wanted = render.PRODUCTS[products[0]].channels
+            cells = received(packets, channels, wanted)
+            edges = render.strip_edges()
+            public["complete"] = round(100 * float(cells.mean()))
+            public["strips"] = len(cells)
+            public["edges"] = [round(1 - e, 5) for e in reversed(edges)] if turn else edges
+            for station, o in zip(public["stations"], own):
+                mine = received(fr.packets(o), channels, wanted)
+                station["cells"] = as_hex(mine[::-1, ::-1] if turn else mine)
+        write_json(part / "pass.json", public)
+        final = PUBLIC_PASSES / info["id"]
+        shutil.rmtree(final, ignore_errors=True)
+        os.rename(part, final)
+    info.update(rendered=time.time(), frames=len(merged), main=public["pictures"][0]["name"] if public["pictures"] else None,
+                complete=public.get("complete", 0), version=int(time.time()))
+    write_json(where / "pass.json", info)
+    log.info("%s: %d frames from %s, %s, %.0f s", info["id"], len(merged), ", ".join(names),
+             ", ".join(p["name"] for p in public["pictures"]) or "no picture", time.monotonic() - started)
+
+
+def render_changed() -> None:
+    for path in sorted(PASSES.glob("*/pass.json"), reverse=True)[:200]:
+        info = read_json(path)
+        if info["changed"] <= info.get("rendered", 0) or time.time() - info["changed"] < QUIET_SECONDS:
+            continue
+        try:
+            publish(path.parent)
+        except (MapError, KeyError, ValueError) as e:
+            log.exception("%s cannot be rendered", info["id"])
+            info["rendered"] = time.time()              # not again until something changes
+            info["problem"] = str(e)
+            write_json(path, info)
+
+
+def public_lists() -> None:
+    passes = []
+    for path in sorted(PASSES.glob("*/pass.json"), reverse=True):
+        p = read_json(path)
+        if p.get("main"):
+            passes.append({"id": p["id"], "satellite": f"METEOR-M N2-{p['satellite']}", "start": p["start"], "main": p["main"],
+                           "frames": p["frames"], "complete": p["complete"], "stations": sorted(p["stations"]), "version": p["version"]})
+        if len(passes) == LATEST:
+            break
+    write_json(PUBLIC_DATA / "passes.json", passes)
+    stations = []
+    for path in sorted(STATIONS.glob("*.json")):
+        s, stats = read_json(path), read_json(STATS / path.name)
+        if s["active"] and stats:
+            stations.append({"id": s["id"], **{k: stats[k] for k in ("lat", "lon", "antenna", "last", "frames", "passes") if k in stats}})
+    write_json(PUBLIC_DATA / "stations.json", stations)
+
+
+def main() -> int:
+    DATA.mkdir(parents=True, exist_ok=True)
+    logging.basicConfig(filename=DATA / "worker.log", level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    with open(DATA / "worker.lock", "w") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return 0                                    # the last run is still busy
+        os.nice(15)                                     # the other web sites come first
+        try:
+            ingest()
+            render_changed()
+            public_lists()
+        except Exception:
+            log.exception("The worker stopped")
+            return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

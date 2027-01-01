@@ -1,28 +1,4 @@
-config/config.ini
-logs/
-results/tle/*
-!results/tle/.gitkeep
-results/passes/*
-!results/passes/.gitkeep
-results/reports/*
-!results/reports/.gitkeep
-systemd/satpi-refresh.service
-systemd/satpi-refresh.timer
 __pycache__/
-results/database/
-*.pyc
-testdata/
-*.log
-de421.bsp
-bin/output/
-
-# Local-only project rules for Claude — never publish
-/CLAUDE.md
-config/*.backup.*
-results/generated_units/
-*.save
-results/iq/
-
-# Compiled from src/ (run make there)
-bin/satpireceive
-bin/satpidecode
+station/bin/
+station/data/
+station/config.ini

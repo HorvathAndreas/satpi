@@ -1,0 +1,580 @@
+#!/usr/bin/env python3
+"""satpi – receive METEOR-M weather satellites and send the frames to satpi.org
+
+One program for the whole station. It waits for the next pass, records it,
+decodes it live and uploads the frames. The pictures are made on satpi.org from
+the frames of all stations.
+
+  satpi setup      enter station ID, key and position
+  satpi status     is everything working?
+  satpi passes     the next passes over this station
+  satpi test       receive for 20 seconds, without upload
+  satpi update     install the latest version
+  satpi run        receive every pass (started by systemd)
+
+Author: Andreas Horvath, https://satpi.org
+"""
+
+from __future__ import annotations
+
+import argparse
+import configparser
+import csv
+import json
+import math
+import os
+import re
+import shutil
+import signal
+import statistics
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any, Dict, List, NamedTuple, Optional
+
+from sgp4.api import Satrec, jday
+
+VERSION = "2.0.0"
+
+HOME = Path(__file__).resolve().parent
+CONFIG = HOME / "config.ini"
+DATA = HOME / "data"
+QUEUE = DATA / "queue"              # recorded, waiting for the upload
+SENT = DATA / "sent"                # kept for a few days
+REFUSED = DATA / "refused"
+ORBIT = DATA / "orbit.json"
+RECEIVER, DECODER = HOME / "bin" / "satpireceive", HOME / "bin" / "satpidecode"
+
+SAMPLE_RATE = 2_400_000
+MARGIN = timedelta(seconds=30)      # recorded before rise and after set
+ORBIT_REFRESH = 6 * 3600
+ORBIT_OLD_DAYS = 14
+KEEP_SENT_DAYS = 7
+SERVICE = "satpi.service"
+
+
+class Problem(Exception):
+    """An expected problem, reported without traceback."""
+
+
+# --- Terminal output ---------------------------------------------------------
+
+COLOR = sys.stdout.isatty() and not os.environ.get("NO_COLOR")
+
+
+def paint(code: str, text: str) -> str:
+    return f"\033[{code}m{text}\033[0m" if COLOR else text
+
+
+def title(text: str) -> None:
+    print(f"{paint('1;36', 'satpi')} {paint('2', VERSION)}  {text}\n")
+
+
+def field(name: str, text: str, state: str = "") -> None:
+    mark = {"ok": paint("32", "●"), "bad": paint("31", "●"), "wait": paint("33", "●"), "": " "}[state]
+    print(f"  {mark} {paint('2', f'{name:<11}')}{text}")
+
+
+def say(text: str) -> None:
+    """Log line of the service; systemd adds the time."""
+    print(text, flush=True)
+
+
+# --- Settings ----------------------------------------------------------------
+
+class Config(NamedTuple):
+    server: str
+    station: str
+    key: str
+    lat: float
+    lon: float
+    alt_m: float
+    min_elevation: float
+    antenna: str
+    device: str
+    gain: float
+    bias_t: bool
+
+
+def load_config() -> Config:
+    if not CONFIG.exists():
+        raise Problem("this station is not set up yet. Run: satpi setup")
+    parser = configparser.ConfigParser(inline_comment_prefixes=(";",), interpolation=None)
+    parser.read(CONFIG, "utf-8")
+    try:
+        s, r = parser["station"], parser["radio"]
+        config = Config(
+            s.get("server", "https://satpi.org").rstrip("/"), s["id"].strip().upper(), s["key"].strip(),
+            s.getfloat("latitude"), s.getfloat("longitude"), s.getfloat("altitude_m", 0), s.getfloat("min_elevation", 15),
+            s.get("antenna", ""), r["device"].strip(), r.getfloat("gain"), r.getboolean("bias_t"))
+    except (KeyError, ValueError, AttributeError) as e:
+        raise Problem(f"{CONFIG}: {e} is missing or wrong") from None
+    if None in config:
+        raise Problem(f"{CONFIG}: {Config._fields[config.index(None)]} is missing")
+    if not (-90 <= config.lat <= 90 and -180 <= config.lon <= 180):
+        raise Problem(f"{CONFIG}: the position is not on this planet")
+    return config
+
+
+def write_config(c: Config) -> None:
+    text = f"""; satpi station, written by "satpi setup"
+
+[station]
+id = {c.station}
+key = {c.key}
+latitude = {c.lat}                 ; degrees, south is negative
+longitude = {c.lon}                ; degrees, west is negative
+altitude_m = {c.alt_m:g}
+min_elevation = {c.min_elevation:g}            ; only passes that climb higher than this, in degrees
+antenna = {c.antenna}
+server = {c.server}
+
+[radio]
+device = {c.device}                ; serial number of the RTL-SDR
+gain = {c.gain}                    ; dB
+bias_t = {'yes' if c.bias_t else 'no'}                    ; 5 V on the antenna cable, only for an amplifier that needs it
+"""
+    descriptor = os.open(CONFIG, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)   # holds the key
+    with os.fdopen(descriptor, "w", encoding="utf-8") as f:
+        f.write(text)
+
+
+# --- Server ------------------------------------------------------------------
+
+class Refused(Exception):
+    """The server answered, but does not want this."""
+
+    def __init__(self, status: int, message: str) -> None:
+        super().__init__(message)
+        self.status = status
+
+
+def request(config: Config, path: str, body: Optional[bytes] = None, headers: Optional[Dict[str, str]] = None) -> Dict[str, Any]:
+    every = {"User-Agent": f"satpi/{VERSION}"}
+    if path.startswith("/api/"):
+        every.update({"X-Satpi-Station": config.station, "X-Satpi-Key": config.key})
+    if body is not None:
+        every["Content-Type"] = "application/octet-stream"
+    call = urllib.request.Request(config.server + path, data=body, headers={**every, **(headers or {})})
+    try:
+        with urllib.request.urlopen(call, timeout=120) as answer:
+            return json.load(answer)
+    except urllib.error.HTTPError as e:
+        try:
+            message = json.load(e)["error"]
+        except (ValueError, KeyError, TypeError):
+            message = f"HTTP {e.code}"
+        raise Refused(e.code, message) from None
+    except (OSError, ValueError) as e:
+        raise Problem(f"{config.server} cannot be reached: {getattr(e, 'reason', e)}") from None
+
+
+def utc(text: str) -> datetime:
+    return datetime.strptime(text, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+
+
+def iso(t: datetime) -> str:
+    return f"{t:%Y-%m-%dT%H:%M:%SZ}"
+
+
+# --- Passes ------------------------------------------------------------------
+
+class Satellite(NamedTuple):
+    number: int
+    name: str
+    frequency: int
+    orbit: Satrec
+
+
+class Pass(NamedTuple):
+    satellite: Satellite
+    start: datetime
+    end: datetime
+    elevation: float
+
+
+def satellites(config: Config) -> List[Satellite]:
+    """Orbit data from satpi.org, kept on disk for times without network."""
+    if not ORBIT.exists() or time.time() - ORBIT.stat().st_mtime > ORBIT_REFRESH:
+        try:
+            data = request(config, "/data/orbit.json")
+            ORBIT.parent.mkdir(parents=True, exist_ok=True)
+            part = ORBIT.with_suffix(".part")
+            part.write_text(json.dumps(data), "utf-8")
+            part.replace(ORBIT)
+        except (Problem, Refused) as e:
+            if not ORBIT.exists():
+                raise Problem(f"no orbit data: {e}") from None
+            say(f"Orbit data not refreshed, using those of {datetime.fromtimestamp(ORBIT.stat().st_mtime):%d %b %H:%M}: {e}")
+    data = json.loads(ORBIT.read_text("utf-8"))
+    return [Satellite(s["number"], s["name"], s["frequency"], Satrec.twoline2rv(s["l1"], s["l2"])) for s in data["satellites"]]
+
+
+def orbit_age_days(satellite: Satellite) -> float:
+    o = satellite.orbit
+    now = datetime.now(timezone.utc)
+    return sum(jday(now.year, now.month, now.day, now.hour, now.minute, now.second)) - o.jdsatepoch - o.jdsatepochF
+
+
+class Sky:
+    """Elevation of a satellite as seen from the station."""
+
+    def __init__(self, config: Config) -> None:
+        a, f = 6378.137, 1 / 298.257223563
+        lat, self._lon = math.radians(config.lat), math.radians(config.lon)
+        e2 = f * (2 - f)
+        n = a / math.sqrt(1 - e2 * math.sin(lat) ** 2)
+        h = config.alt_m / 1000
+        self._flat, self._z = (n + h) * math.cos(lat), (n * (1 - e2) + h) * math.sin(lat)
+        self._cos, self._sin = math.cos(lat), math.sin(lat)
+
+    def elevation(self, orbit: Satrec, t: datetime) -> float:
+        jd, fraction = jday(t.year, t.month, t.day, t.hour, t.minute, t.second + t.microsecond / 1e6)
+        error, position, _ = orbit.sgp4(jd, fraction)
+        if error:
+            raise Problem(f"the orbit data cannot be used (error {error})")
+        d = jd - 2451545.0 + fraction
+        sidereal = math.radians((280.46061837 + 360.98564736629 * d) % 360)
+        # Turn the station into the frame of the satellite
+        angle = sidereal + self._lon
+        up = (self._cos * math.cos(angle), self._cos * math.sin(angle), self._sin)
+        here = (self._flat * math.cos(angle), self._flat * math.sin(angle), self._z)
+        view = [p - q for p, q in zip(position, here)]
+        return math.degrees(math.asin(sum(v * u for v, u in zip(view, up)) / math.hypot(*view)))
+
+
+def find_passes(config: Config, hours: float, since: Optional[datetime] = None) -> List[Pass]:
+    sky, step = Sky(config), timedelta(seconds=30)
+    begin = since or datetime.now(timezone.utc)
+    out: List[Pass] = []
+    for satellite in satellites(config):
+        def height(t: datetime) -> float:
+            return sky.elevation(satellite.orbit, t)
+
+        def horizon(below: datetime, above: datetime) -> datetime:
+            for _ in range(8):
+                middle = below + (above - below) / 2
+                below, above = (below, middle) if height(middle) > 0 else (middle, above)
+            return above.replace(microsecond=0)
+
+        t, last = begin, height(begin)
+        start, top = (begin, last) if last > 0 else (None, 0.0)
+        while t < begin + timedelta(hours=hours) or start:
+            t += step
+            now = height(t)
+            if now > 0 and start is None:
+                start, top = horizon(t - step, t), now
+            top = max(top, now)
+            if now <= 0 and start:
+                if top >= config.min_elevation:
+                    out.append(Pass(satellite, start, horizon(t, t - step), top))
+                start = None
+    return sorted(out, key=lambda p: p.start)
+
+
+# --- Receiving ---------------------------------------------------------------
+
+def receive(config: Config, frequency: int, until: datetime, cadu: Path) -> int:
+    """Record and decode until *until*. Returns the number of correct frames."""
+    seconds = (until - datetime.now(timezone.utc)).total_seconds()
+    if seconds <= 0:
+        return 0
+    command = [str(RECEIVER), "--frequency", str(frequency), "--sample-rate", str(SAMPLE_RATE), "--gain", str(config.gain),
+               "--device", config.device, "--duration", f"{seconds:.0f}", "--stdout"]
+    if config.bias_t:
+        command.append("--bias-t")
+    radio = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=False)
+    decoder = subprocess.Popen([str(DECODER), "--input", "-", "--sample-rate", str(SAMPLE_RATE), "--output", str(cadu)],
+                               stdin=radio.stdout, stderr=subprocess.DEVNULL)
+    radio.stdout.close()                            # the decoder alone holds the pipe now
+    try:
+        problem = radio.stderr.read().decode(errors="replace")
+        code = radio.wait()
+        decoded = decoder.wait(timeout=60)
+    except BaseException:
+        for process in (radio, decoder):
+            process.terminate()
+            process.wait()
+        raise
+    errors = [line for line in problem.splitlines() if line.startswith("Error")]
+    if code == 1:
+        raise Problem(errors[-1][7:] if errors else "the radio stopped")
+    if decoded == 1:
+        raise Problem("the decoder stopped, is the disk full?")
+    return cadu.stat().st_size // 1024
+
+
+def signal_quality(cadu: Path) -> Optional[float]:
+    """Median signal-to-noise ratio while the signal was locked."""
+    try:
+        with open(f"{cadu}.csv", encoding="utf-8") as f:
+            values = [float(row["snr_db"]) for row in csv.DictReader(f) if row["sync"] == "1"]
+    except OSError:
+        return None
+    return round(statistics.median(values), 1) if values else None
+
+
+def record(config: Config, p: Pass) -> None:
+    QUEUE.mkdir(parents=True, exist_ok=True)
+    name = f"{p.start:%Y-%m-%d_%H-%M-%S}_M2-{p.satellite.number}"
+    cadu = QUEUE / f"{name}.part"
+    say(f"{p.satellite.name}, up to {p.elevation:.0f} degrees, until {p.end.astimezone():%H:%M}")
+    begin = max(p.start - MARGIN, datetime.now(timezone.utc))
+    frames = receive(config, p.satellite.frequency, p.end + MARGIN, cadu)
+    # Rounded to about 10 km: satpi.org never learns the exact position
+    report = {"lat": round(config.lat, 1), "lon": round(config.lon, 1), "snr": signal_quality(cadu),
+              "gain": config.gain, "antenna": config.antenna, "version": VERSION}
+    say(f"{frames} frames" + (f", signal {report['snr']} dB" if report["snr"] else ", nothing heard"))
+    Path(f"{cadu}.csv").unlink(missing_ok=True)
+    info = {"satellite": p.satellite.number, "start": iso(begin), "end": iso(p.end + MARGIN), "report": report}
+    cadu.rename(QUEUE / f"{name}.cadu")
+    (QUEUE / f"{name}.json").write_text(json.dumps(info), "utf-8")
+
+
+def send_queue(config: Config) -> None:
+    for path in sorted(QUEUE.glob("*.json")):
+        cadu, info = path.with_suffix(".cadu"), json.loads(path.read_text("utf-8"))
+        headers = {"X-Satpi-Satellite": str(info["satellite"]), "X-Satpi-Start": info["start"], "X-Satpi-End": info["end"],
+                   "X-Satpi-Report": json.dumps(info["report"])}
+        try:
+            request(config, "/api/upload.php", cadu.read_bytes(), headers)
+            target = SENT
+            say(f"Sent {path.stem}")
+        except Problem as e:
+            say(f"{len(list(QUEUE.glob('*.json')))} passes wait for the upload: {e}")
+            return
+        except Refused as e:
+            if e.status not in (400, 413):          # wrong key, or the server is busy: try again later
+                say(f"Upload refused: {e}")
+                return
+            target = REFUSED
+            say(f"{path.stem} was refused: {e}")
+        target.mkdir(parents=True, exist_ok=True)
+        for file in (path, cadu):
+            file.replace(target / file.name)
+    for file in SENT.glob("*"):
+        if time.time() - file.stat().st_mtime > KEEP_SENT_DAYS * 86400:
+            file.unlink()
+
+
+# --- Commands ----------------------------------------------------------------
+
+def clock_ok() -> bool:
+    """A Raspberry Pi without battery starts with a wrong clock."""
+    if not shutil.which("timedatectl"):
+        return True
+    answer = subprocess.run(["timedatectl", "show", "-p", "NTPSynchronized", "--value"], capture_output=True, text=True)
+    return answer.stdout.strip() != "no"
+
+
+def run(config: Config) -> int:
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+    for leftover in QUEUE.glob("*.part*"):
+        leftover.unlink()
+    for _ in range(60):
+        if clock_ok():
+            break
+        time.sleep(5)
+    else:
+        raise Problem("the clock is not synchronized, pass times would be wrong")
+    say(f"satpi {VERSION}, station {config.station}")
+    announced, done = None, datetime.now(timezone.utc)
+    while True:
+        send_queue(config)
+        coming = find_passes(config, 30, done)
+        now = datetime.now(timezone.utc)
+        if not coming:
+            time.sleep(600)
+            done = max(done, datetime.now(timezone.utc))
+            continue
+        p = coming[0]
+        if announced != (p.satellite.number, p.end):
+            say(f"Next: {p.satellite.name} at {p.start.astimezone():%a %H:%M:%S}, up to {p.elevation:.0f} degrees")
+            announced = (p.satellite.number, p.end)
+        wait = (p.start - MARGIN - now).total_seconds()
+        if wait > 0:
+            time.sleep(min(wait, 600))              # often enough to retry uploads
+            continue
+        if p.end > now:
+            record(config, p)
+        done = p.end + timedelta(seconds=1)
+
+
+def command_passes(config: Config) -> int:
+    title(f"next passes over {config.station}")
+    print("  " + paint("2", f"{'Satellite':<15}{'Rises':<16}{'Sets':<8}Highest"))
+    for p in find_passes(config, 48):
+        print(f"  {p.satellite.name:<15}{p.start.astimezone():%a %H:%M:%S}    {p.end.astimezone():%H:%M}   {p.elevation:3.0f}°")
+    return 0
+
+
+def dongles() -> List[str]:
+    answer = subprocess.run([str(RECEIVER), "--list"], capture_output=True, text=True)
+    return re.findall(r"^\d+: .*, SN (.*)$", answer.stdout, re.M)
+
+
+def command_status(config: Config) -> int:
+    title(f"station {config.station}")
+    good = True
+
+    def check(name: str, ok: bool, text: str) -> None:
+        nonlocal good
+        good &= ok
+        field(name, text, "ok" if ok else "bad")
+
+    active = subprocess.run(["systemctl", "is-active", SERVICE], capture_output=True, text=True).stdout.strip()
+    check("Service", active == "active", "running" if active == "active" else f"{active or 'not installed'}. Start it with: sudo systemctl start satpi")
+    check("Radio", config.device in dongles(), f"RTL-SDR {config.device}" if config.device in dongles() else f"RTL-SDR {config.device} not found. Is it plugged in?")
+    check("Clock", clock_ok(), "synchronized" if clock_ok() else "not synchronized")
+    try:
+        mine = request(config, "/api/station.php")
+        check("satpi.org", True, f"{mine['frames']} frames from {mine['passes']} passes, last upload {mine['last'] or 'never'}")
+        if mine["error"]:
+            check("", False, f"last upload: {mine['error']}")
+    except (Problem, Refused) as e:
+        check("satpi.org", False, str(e))
+    waiting = len(list(QUEUE.glob("*.json")))
+    field("Queue", f"{waiting} passes wait for the upload" if waiting else "everything sent", "wait" if waiting else "ok")
+    try:
+        ages = [orbit_age_days(s) for s in satellites(config)]
+        check("Orbit data", max(ages) < ORBIT_OLD_DAYS, f"{max(ages):.0f} days old")
+        coming = find_passes(config, 48)
+        field("Next pass", f"{coming[0].satellite.name}, {coming[0].start.astimezone():%a %H:%M}, up to {coming[0].elevation:.0f}°" if coming else "none within 48 hours")
+    except Problem as e:
+        check("Orbit data", False, str(e))
+    print()
+    return 0 if good else 1
+
+
+def command_test(config: Config) -> int:
+    title("test of the radio, 20 seconds")
+    DATA.mkdir(exist_ok=True)
+    cadu = DATA / "test.part"
+    try:
+        frames = receive(config, satellites(config)[0].frequency, datetime.now(timezone.utc) + timedelta(seconds=20), cadu)
+        with open(f"{cadu}.csv", encoding="utf-8") as f:
+            overload = max((float(r["clipping_percent"]) for r in csv.DictReader(f)), default=0)
+    finally:
+        cadu.unlink(missing_ok=True)
+        Path(f"{cadu}.csv").unlink(missing_ok=True)
+    field("Radio", "delivers data", "ok")
+    field("Overload", f"{overload:.1f}% of the samples" + (". Lower the gain" if overload > 1 else ""), "bad" if overload > 1 else "ok")
+    field("Frames", str(frames) if frames else "0, normal unless a satellite is above you right now")
+    print()
+    return 0
+
+
+def ask(question: str, default: str = "", check=lambda text: text) -> Any:
+    while True:
+        text = input(f"  {question}" + (paint("2", f" [{default}]") if default else "") + ": ").strip() or default
+        try:
+            return check(text)
+        except ValueError as e:
+            print(paint("31", f"    {e}"))
+
+
+def number(low: float, high: float):
+    def check(text: str) -> float:
+        try:
+            value = float(text.replace(",", "."))
+        except ValueError:
+            raise ValueError("please enter a number, e.g. 47.5") from None
+        if not low <= value <= high:
+            raise ValueError(f"must be between {low:g} and {high:g}")
+        return value
+    return check
+
+
+def command_setup() -> int:
+    title("setup")
+    old = load_config() if CONFIG.exists() else None
+    found = dongles()
+    if not found:
+        raise Problem("no RTL-SDR found. Plug it in and run satpi setup again")
+
+    def station_id(text: str) -> str:
+        if not re.fullmatch(r"[A-Z]{2}-\d{3}", text.upper()):
+            raise ValueError("an ID looks like CH-001. Ask for yours on https://satpi.org/start.html")
+        return text.upper()
+
+    def secret(text: str) -> str:
+        if not re.fullmatch(r"satpi_[\w-]{20,}", text):
+            raise ValueError("a key starts with satpi_")
+        return text
+
+    def yes(text: str) -> bool:
+        if text.lower() not in ("yes", "y", "no", "n"):
+            raise ValueError("please answer yes or no")
+        return text.lower().startswith("y")
+
+    def device(text: str) -> str:
+        if text not in found:
+            raise ValueError(f"not connected. Found: {', '.join(found)}")
+        return text
+
+    print("  Station ID and key come from satpi.org.\n")
+    station = ask("Station ID", old.station if old else "", station_id)
+    key = ask("Station key", old.key if old else "", secret)
+    print("\n  Your position stays on this computer. satpi.org gets it rounded to about 10 km.\n")
+    lat = ask("Latitude", str(old.lat) if old else "", number(-90, 90))
+    lon = ask("Longitude", str(old.lon) if old else "", number(-180, 180))
+    alt = ask("Altitude in meters", f"{old.alt_m:g}" if old else "0", number(-500, 9000))
+    print()
+    antenna = ask("Antenna, e.g. V-dipole or QFH", old.antenna if old else "V-dipole")
+    chosen = ask("Serial number of the RTL-SDR", old.device if old and old.device in found else found[0], device)
+    print("\n  Bias-T puts 5 V on the antenna cable. Only say yes if your amplifier needs it.\n")
+    bias = ask("Bias-T", ("yes" if old.bias_t else "no") if old else "no", yes)
+    config = Config(old.server if old else "https://satpi.org", station, key, lat, lon, alt, old.min_elevation if old else 15.0,
+                    antenna, chosen, old.gain if old else 38.6, bias)
+    print()
+    try:
+        request(config, "/api/station.php")
+    except (Problem, Refused) as e:
+        raise Problem(f"{e}. Nothing was saved") from None
+    write_config(config)
+    field("satpi.org", f"knows {station}", "ok")
+    field("Saved", str(CONFIG), "ok")
+    print("\n  Start the station with: " + paint("1", "sudo systemctl restart satpi") + "\n")
+    return 0
+
+
+def command_update() -> int:
+    title("update")
+    repository = HOME.parent
+    for command in (["git", "-C", str(repository), "pull", "--ff-only"], ["make", "-C", str(HOME / "src")],
+                    ["sudo", "systemctl", "restart", "satpi"]):
+        if subprocess.run(command).returncode:
+            raise Problem(f"{' '.join(command)} failed")
+    return 0
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(prog="satpi", description="Receive METEOR-M weather satellites for satpi.org")
+    commands = parser.add_subparsers(dest="command", required=True, metavar="COMMAND")
+    for name, text in (("setup", "enter station ID, key and position"), ("status", "is everything working?"),
+                       ("passes", "the next passes over this station"), ("test", "receive for 20 seconds, without upload"),
+                       ("update", "install the latest version"), ("run", "receive every pass (started by systemd)")):
+        commands.add_parser(name, help=text)
+    parser.add_argument("--version", action="version", version=f"satpi {VERSION}")
+    command = parser.parse_args().command
+    try:
+        if command == "setup":
+            return command_setup()
+        if command == "update":
+            return command_update()
+        config = load_config()
+        return {"run": run, "status": command_status, "passes": command_passes, "test": command_test}[command](config)
+    except Problem as e:
+        print(f"Error: {e}", file=sys.stderr, flush=True)
+        return 1
+    except KeyboardInterrupt:
+        print()
+        return 130
+
+
+if __name__ == "__main__":
+    sys.exit(main())
