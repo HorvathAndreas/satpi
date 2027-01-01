@@ -143,3 +143,6 @@ footer p{max-width:40em}
 .warn{border-left:4px solid var(--coast);padding:.2rem 0 .2rem 1.1rem;margin-top:1.5rem}
 .warn p{margin-top:0}
 
+.sub{margin-top:2.75rem;font-size:1.35rem}
+.steps{display:grid;grid-template-columns:repeat(auto-fit,minmax(19rem,1fr));gap:1.1rem 2.5rem;margin:1.1rem 0 0;padding-left:1.4rem}
+.steps li{padding-left:.3rem;color:#dfe6f3}.steps b{color:#fff}.steps li::marker{color:#ffd84a;font-weight:600}
