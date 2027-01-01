@@ -38,7 +38,7 @@ function draw(){
   cx.stroke()});
  cx.setLineDash([]);
  var fs=Math.max(11*(window.devicePixelRatio||1),w/85);cx.font="600 "+fs+"px 'JetBrains Mono',monospace";cx.textBaseline="middle";
- function tag(t,x,y,bg,fg){var m=cx.measureText(t).width+fs*.8,l=x+m+fs>w?x-m-fs*.7:x+fs*.7;cx.fillStyle=bg;cx.fillRect(l,y-fs*.8,m,fs*1.6);cx.fillStyle=fg;cx.fillText(t,l+fs*.4,y+1)}
+ function tag(t,x,y,bg,fg){y=Math.min(Math.max(y,fs*.9),cv.height-fs*.9);var m=cx.measureText(t).width+fs*.8,l=x+m+fs>w?x-m-fs*.7:x+fs*.7;cx.fillStyle=bg;cx.fillRect(l,y-fs*.8,m,fs*1.6);cx.fillStyle=fg;cx.fillText(t,l+fs*.4,y+1)}
  stations.forEach(function(s){if(s.lat===undefined)return;var q=xy(s.lat,s.lon);cx.fillStyle="#fff";cx.fillRect(q[0]-k*.45,q[1]-k*.45,k*.9,k*.9)});
  var me=xy(home[0],home[1]);cx.strokeStyle=C.you;cx.lineWidth=Math.max(2,w/600);cx.strokeRect(me[0]-k*.9,me[1]-k*.9,k*1.8,k*1.8);
  P.forEach(function(p,i){if(!p)return;var a=xy(p.lat,p.lon);cx.fillStyle="#fff";cx.beginPath();cx.arc(a[0],a[1],k*.95,0,7);cx.fill();tag(sats[i].name,a[0],a[1],"#fff","#0b1b40")});
