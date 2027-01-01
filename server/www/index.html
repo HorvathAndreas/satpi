@@ -121,9 +121,14 @@
    <div><dt>RTL-SDR stick</dt><dd>I use the RTL-SDR Blog V4.</dd></div>
    <div><dt>V-dipole</dt><dd>Two rods of about 53 cm, a quarter wavelength, 120° apart and level with the ground. The best place to start.</dd></div>
    <div><dt>Filtered amplifier</dt><dd>Optional. I use a SAWbird NOAA, which lets 137 MHz through and keeps strong neighbours out.</dd></div>
-   <div><dt>Power</dt><dd>A ready-made USB supply, kept dry. Leave mains wiring inside a box to an electrician.</dd></div>
-   <div><dt>Patience</dt><dd>For hunting interference. Solar inverters, LED lamps and cheap power supplies are the usual suspects.</dd></div>
+   <div><dt>Power supply</dt><dd>The USB-C supply made for the Raspberry Pi, kept dry. Or Power over Ethernet with a PoE HAT: then one cable brings power and network to the antenna. Leave mains wiring inside a box to an electrician.</dd></div>
+   <div><dt>Network</dt><dd>WLAN or LAN, both work. Only the frames travel, about 5 MB for a good pass.</dd></div>
   </dl>
+  <div class="world">
+   <div><h3>Where to put the antenna</h3><p>Where it sees the most sky. Roof or garden is best, a balcony works too. Every house, hill or tree in the way cuts a piece off the picture. Mount the V-dipole level, with its open side to the north or south, because the satellites pass from pole to pole.</p></div>
+   <div><h3>Keep your distance from noise</h3><p>Solar inverters, LED lamps, screens and cheap chargers drown out the satellite. A few meters can change everything. <code>satpi noise</code> shows the interference live while you move the antenna around. And keep the cable to the stick short.</p></div>
+   <div><h3>What it costs</h3><p>About 150 to 180 US dollars if you buy everything new (end of 2026): around 80 for a Raspberry Pi 5 with 2 GB, 55 for the stick with a small dipole set, the rest for power supply, SD card and cable. The amplifier comes on top. satpi itself is free.</p></div>
+  </div>
  </section>
 
  <section id="world">
