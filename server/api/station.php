@@ -1,5 +1,5 @@
 <?php
-// satpi server: lets a station check its ID and key, and see its own numbers
+// satpi server: lets a station check its key and see its own numbers
 declare(strict_types=1);
 require __DIR__ . '/common.php';
 

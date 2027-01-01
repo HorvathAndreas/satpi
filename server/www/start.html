@@ -14,12 +14,7 @@
 <h1>Start here</h1>
 <p class="lede">In one afternoon you build a station that catches weather satellites by itself. Your station only listens. The pictures are made on satpi.org, from your frames and those of everybody else.</p>
 
-<h2>1. Ask for a station ID</h2>
-<p>Every station gets its own ID of five hexadecimal digits, for example 5A791. With it comes a secret key, so that nobody else can send data in your name.</p>
-<div class="acts"><a class="btn" href="mailto:info@andreas-horvath.ch?subject=satpi%20station%20ID&amp;body=Hi%20Andreas%2C%0A%0AI%20would%20like%20to%20run%20a%20satpi%20station.%0A%0ACountry%3A%20%0ANearest%20town%3A%20%0AAntenna%20%28if%20you%20know%20already%29%3A%20%0A">Ask for an ID by mail</a></div>
-<p>I answer by hand, so give me a day or two. You can build everything else in the meantime.</p>
-
-<h2>2. Get the parts</h2>
+<h2>1. Get the parts</h2>
 <ul>
 <li><b>Raspberry Pi 5</b> with an SD card of 16 GB or more. The two stations so far run on this model.</li>
 <li><b>Power supply</b>: the USB-C supply made for the Raspberry Pi, or Power over Ethernet with a PoE HAT.</li>
@@ -30,7 +25,7 @@
 </ul>
 <p>All of it new costs about 150 to 180 US dollars without the amplifier (end of 2026).</p>
 
-<h2>3. Put up the antenna</h2>
+<h2>2. Put up the antenna</h2>
 <img src="img/station-v-dipole.webp" alt="Two rods forming a V on a small board, clamped to a pole">
 <p>Spread the two rods to a V of 120° and mount it level with the ground, with the open side to the north or south. One rod goes to the core of the cable, the other one to its shield.</p>
 <ul>
@@ -40,28 +35,29 @@
 </ul>
 <div class="warn"><p>Stay well away from power lines, secure yourself when you work at height, and take the antenna down or disconnect it in a thunderstorm. Use a ready-made power supply and keep it dry. Mains wiring inside a box is work for an electrician.</p></div>
 
-<h2>4. Prepare the SD card</h2>
+<h2>3. Prepare the SD card</h2>
 <p>Install <a href="https://www.raspberrypi.com/software/">Raspberry Pi Imager</a> on your computer. Choose your model and <b>Raspberry Pi OS Lite (64-bit)</b>. In the settings, enter a host name, a user name with password and your WLAN, and switch on SSH. Write the card, put it into the Raspberry Pi, plug in the RTL-SDR stick and switch it on.</p>
 <p>After a few minutes, log in from your computer with the names you chose:</p>
 <pre>ssh yourname@yourhost.local</pre>
 
-<h2>5. Install satpi</h2>
+<h2>4. Install satpi</h2>
 <pre>curl -fo install.sh https://satpi.org/install
 bash install.sh</pre>
 <p>This takes a few minutes. Then restart once with <code>sudo reboot</code> and log in again.</p>
 
-<h2>6. Enter your ID</h2>
+<h2>5. Introduce your station</h2>
 <pre>satpi setup</pre>
-<p>It asks for station ID, key, position and antenna, and checks them with satpi.org right away. Your exact position stays on your Raspberry Pi. satpi.org only gets it rounded to about 10 km.</p>
+<p>It asks for your position and antenna. Then satpi.org gives your station its ID, five hexadecimal digits such as 5A791. No account, no password, no waiting.</p>
+<p>In the background your Raspberry Pi makes a pair of keys. It signs everything it sends with the private one, which never leaves it. satpi.org only knows the public one and checks the signature, so nobody can send data in your name. If you move to another SD card, take the file <code>~/satpi/station/station.key</code> with you and you keep your ID.</p>
 <div class="warn"><p>Only switch on the bias-T if your amplifier needs it. It puts 5 V on the antenna cable, which can damage other equipment.</p></div>
 
-<h2>7. Listen</h2>
+<h2>6. Listen</h2>
 <pre>satpi test
 sudo systemctl start satpi
 satpi passes</pre>
 <p>That was it. From now on your station waits for the next pass by itself, also after a power cut. A few minutes after a pass your frames are in the picture on the <a href="./">start page</a>. Choose “Each station’s share” to see which parts came from you.</p>
 
-<h2>8. Tune it (when it runs)</h2>
+<h2>7. Tune it (when it runs)</h2>
 <pre>satpi noise
 satpi gain</pre>
 <p><code>satpi noise</code> shows once a second how strong the interference is. Move the antenna, unplug a power supply, watch the number: lower is better. <code>satpi gain</code> uses one good pass to compare the gains of your stick, switching every second, and tells you which one hears best. You only confirm. That needs 12 GB of free space for the recording, which is deleted afterwards.</p>
@@ -78,7 +74,10 @@ satpi gain</pre>
 <li><code>satpi test</code> reports overload? Let <code>satpi gain</code> find a better one, or lower <code>gain</code> in <code>~/satpi/station/config.ini</code>, for example from 38.6 to 28.0, and restart with <code>sudo systemctl restart satpi</code>.</li>
 </ul>
 <h3>Stuck?</h3>
-<p>Write to <a href="mailto:info@andreas-horvath.ch?subject=satpi%20help">info@andreas-horvath.ch</a> and include the output of <code>satpi status</code>. Never send your key.</p>
+<p>Write to <a href="mailto:info@andreas-horvath.ch?subject=satpi%20help">info@andreas-horvath.ch</a> and include the output of <code>satpi status</code>. It contains no secrets. Never send the file <code>station.key</code>.</p>
+
+<h2>What satpi.org knows about you</h2>
+<p>Public are the station ID, the antenna, the position rounded to about 10 km and the frames you received. Name and mail address are optional. I only use them to reach you, and they are never published. Write to me and I delete your station.</p>
 </main>
 </div>
 </body>

@@ -13,7 +13,7 @@ Want to take part? **[Start here](https://satpi.org/start.html)**
     ──────────────────────                     ─────────
     satpireceive   RTL-SDR → raw radio
     satpidecode    radio → correct frames
-    satpi          waits for passes, uploads → api/upload.php   checks ID and key
+    satpi          waits for passes, uploads → api/upload.php   checks the signature
                                                worker           checks the parity, merges all stations,
                                                                 draws pictures and map
                                                web site         shows the result and who received what
@@ -37,7 +37,7 @@ How to run the server: [server/README.md](server/README.md)
 
     curl -fo install.sh https://satpi.org/install
     bash install.sh
-    satpi setup         # station ID, key, position
+    satpi setup         # position and antenna, gets a station ID
     satpi status        # is everything working?
     satpi passes        # what comes next?
     satpi noise         # how strong is the interference here? For placing the antenna

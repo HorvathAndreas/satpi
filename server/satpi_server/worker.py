@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import fcntl
 import logging
+import logging.handlers
 import os
 import shutil
 import time
@@ -30,7 +31,11 @@ from .settings import DATA, INCOMING, ORBIT, PASSES, PUBLIC_DATA, PUBLIC_PASSES,
 QUIET_SECONDS = int(os.environ.get("SATPI_QUIET_SECONDS", 60))              # render when no further upload arrived for this long
 JOIN = timedelta(seconds=60)    # uploads of the same pass overlap, or nearly so
 CLOCK_TOLERANCE = timedelta(minutes=5)
-LATEST = 60                     # passes in the public list
+LATEST = 300                    # passes in the public list
+KEEP_ALL = timedelta(days=30)   # after that only one compressed picture of a pass stays
+KEEP_REJECTED = timedelta(days=7)
+MIN_FREE_BYTES = 80e9           # the disk is shared with other web sites: below this, older passes shrink earlier
+LATE_UPLOADS = timedelta(days=8)        # the api accepts uploads for 7 days, so until then the frames are needed
 PREVIEW_WIDTH = 1400
 THUMB_WIDTH = 320
 MAP_LAYERS = ["coast", "borders", "capitals", "metropolises"]
@@ -167,7 +172,9 @@ def publish(where: Path) -> None:
         log.warning("%s: %d frames differ between stations", info["id"], conflicts)
     packets = fr.packets(merged)
     channels = render.read_channels(packets)
-    orbit = {s["number"]: (s["l1"], s["l2"]) for s in read_json(ORBIT)["satellites"]}
+    # Orbit data are only exact for some days, so every pass keeps its own
+    orbit = info.get("orbit") or next([s["l1"], s["l2"]] for s in read_json(ORBIT)["satellites"] if s["number"] == info["satellite"])
+    info["orbit"] = orbit
     public = {"id": info["id"], "satellite": f"METEOR-M N2-{info['satellite']}", "start": info["start"], "end": info["end"],
               "frames": len(merged), "stations": [], "pictures": []}
     shared = [sum(n in o for o in own) for n in merged]
@@ -177,7 +184,7 @@ def publish(where: Path) -> None:
         public["stations"].append({"id": n, "frames": info["stations"][n]["frames"], "only": only[n]})
 
     if channels.pixels:
-        geo = GeoMap(info["satellite"], orbit[info["satellite"]], channels.block_lines, channels.block_seconds,
+        geo = GeoMap(info["satellite"], tuple(orbit), channels.block_lines, channels.block_seconds,
                      next(iter(channels.pixels.values())).shape[0], render.COLUMNS)
         turn = geo.northbound
         source = render.Source(channels, geo.sea() if 4 in channels.pixels else None)
@@ -230,6 +237,50 @@ def render_changed() -> None:
             write_json(path, info)
 
 
+# --- Disk space --------------------------------------------------------------
+
+def shrink(where: Path, info: Dict[str, Any]) -> None:
+    """Keep only the compressed main picture of this pass. About 0.4 MB instead of 10 or more."""
+    public = PUBLIC_PASSES / info["id"]
+    shown = read_json(public / "pass.json")
+    if shown and info.get("main"):
+        picture = next(p for p in shown["pictures"] if p["name"] == info["main"])
+        picture.update(full=picture["preview"], width=PREVIEW_WIDTH, height=round(picture["height"] * PREVIEW_WIDTH / picture["width"]))
+        shown["pictures"] = [picture]
+        write_json(public / "pass.json", shown)
+        keep = {"pass.json", picture["preview"], f"{info['main']}-small.webp"}
+        for file in public.iterdir():
+            if file.name not in keep:
+                file.unlink()
+    for file in where.glob("*.cadu"):
+        file.unlink()
+    info.update(small=True, version=int(time.time()))
+    write_json(where / "pass.json", info)
+
+
+def save_space() -> None:
+    """Once an hour."""
+    marker = DATA / "last-cleanup"
+    if marker.exists() and time.time() - marker.stat().st_mtime < 3600:
+        return
+    marker.touch()
+    now = datetime.now(timezone.utc)
+    done = 0
+    for path in sorted(PASSES.glob("*/pass.json")):     # oldest first
+        info = read_json(path)
+        age = now - parse_time(info["end"])
+        if info.get("small") or info.get("rendered", 0) < info["changed"] or age < LATE_UPLOADS:
+            continue
+        if age > KEEP_ALL or shutil.disk_usage(DATA).free < MIN_FREE_BYTES:
+            shrink(path.parent, info)
+            done += 1
+    if done:
+        log.info("%d old passes reduced to one picture", done)
+    for file in REJECTED.glob("*"):
+        if time.time() - file.stat().st_mtime > KEEP_REJECTED.total_seconds():
+            file.unlink()
+
+
 def public_lists() -> None:
     passes = []
     for path in sorted(PASSES.glob("*/pass.json"), reverse=True):
@@ -250,7 +301,8 @@ def public_lists() -> None:
 
 def main() -> int:
     DATA.mkdir(parents=True, exist_ok=True)
-    logging.basicConfig(filename=DATA / "worker.log", level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    logfile = logging.handlers.RotatingFileHandler(DATA / "worker.log", maxBytes=2_000_000, backupCount=1)
+    logging.basicConfig(handlers=[logfile], level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     with open(DATA / "worker.lock", "w") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -260,6 +312,7 @@ def main() -> int:
         try:
             ingest()
             render_changed()
+            save_space()
             public_lists()
         except Exception:
             log.exception("The worker stopped")

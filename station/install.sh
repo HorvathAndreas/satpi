@@ -12,7 +12,7 @@ step() { printf '\n\033[1;36m%s\033[0m\n' "$*"; }
 
 step "1/4  Packages"
 sudo apt-get update
-sudo apt-get install -y git g++ make pkg-config librtlsdr-dev rtl-sdr python3-sgp4 python3-numpy
+sudo apt-get install -y git g++ make pkg-config librtlsdr-dev rtl-sdr python3-sgp4 python3-numpy python3-cryptography
 
 step "2/4  satpi"
 if [[ -d $dir/.git ]]; then git -C "$dir" pull --ff-only

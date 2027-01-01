@@ -20,9 +20,11 @@ Author: Andreas Horvath, https://satpi.org
 from __future__ import annotations
 
 import argparse
+import base64
 import configparser
 import csv
 import fcntl
+import hashlib
 import json
 import math
 import os
@@ -46,6 +48,7 @@ VERSION = "2.0.0"
 
 HOME = Path(__file__).resolve().parent
 CONFIG = HOME / "config.ini"
+KEY = HOME / "station.key"           # private, never leaves this computer
 DATA = HOME / "data"
 QUEUE = DATA / "queue"              # recorded, waiting for the upload
 SENT = DATA / "sent"                # kept for a few days
@@ -99,7 +102,6 @@ def say(text: str) -> None:
 class Config(NamedTuple):
     server: str
     station: str
-    key: str
     lat: float
     lon: float
     alt_m: float
@@ -118,7 +120,7 @@ def load_config() -> Config:
     try:
         s, r = parser["station"], parser["radio"]
         config = Config(
-            s.get("server", "https://satpi.org").rstrip("/"), s["id"].strip().upper(), s["key"].strip(),
+            s.get("server", "https://satpi.org").rstrip("/"), s["id"].strip().upper(),
             s.getfloat("latitude"), s.getfloat("longitude"), s.getfloat("altitude_m", 0), s.getfloat("min_elevation", 15),
             s.get("antenna", ""), r["device"].strip(), r.getfloat("gain"), r.getboolean("bias_t"))
     except (KeyError, ValueError, AttributeError) as e:
@@ -135,7 +137,6 @@ def write_config(c: Config) -> None:
 
 [station]
 id = {c.station}
-key = {c.key}
 latitude = {c.lat}                 ; degrees, south is negative
 longitude = {c.lon}                ; degrees, west is negative
 altitude_m = {c.alt_m:g}
@@ -163,13 +164,38 @@ class Refused(Exception):
         self.status = status
 
 
-def request(config: Config, path: str, body: Optional[bytes] = None, headers: Optional[Dict[str, str]] = None) -> Dict[str, Any]:
-    every = {"User-Agent": f"satpi/{VERSION}"}
+def private_key(create: bool = False) -> Any:
+    """Every upload is signed with it. satpi.org only knows the public half."""
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+    if not KEY.exists():
+        if not create:
+            raise Problem(f"{KEY} is missing. Run: satpi setup")
+        new = Ed25519PrivateKey.generate()
+        with open(os.open(KEY, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as f:
+            f.write(base64.b64encode(new.private_bytes_raw()) + b"\n")
+    try:
+        return Ed25519PrivateKey.from_private_bytes(base64.b64decode(KEY.read_bytes()))
+    except ValueError:
+        raise Problem(f"{KEY} is damaged") from None
+
+
+def public_key() -> str:
+    return base64.b64encode(private_key().public_key().public_bytes_raw()).decode()
+
+
+def request(server: str, path: str, station: str = "", body: Optional[bytes] = None, headers: Optional[Dict[str, str]] = None) -> Dict[str, Any]:
+    """Call satpi.org. What is signed: see server/api/common.php."""
+    every = {"User-Agent": f"satpi/{VERSION}", **(headers or {})}
     if path.startswith("/api/"):
-        every.update({"X-Satpi-Station": config.station, "X-Satpi-Key": config.key})
+        every.update({"X-Satpi-Station": station, "X-Satpi-Time": str(int(time.time()))})
+        lines = ["satpi", "GET" if body is None else "POST", path]
+        lines += [every.get(f"X-Satpi-{name}", "") for name in ("Time", "Station", "Satellite", "Start", "End", "Report")]
+        lines.append(hashlib.sha256(body or b"").hexdigest())
+        every["X-Satpi-Signature"] = base64.b64encode(private_key().sign("\n".join(lines).encode())).decode()
     if body is not None:
         every["Content-Type"] = "application/octet-stream"
-    call = urllib.request.Request(config.server + path, data=body, headers={**every, **(headers or {})})
+    call = urllib.request.Request(server + path, data=body, headers=every)
     try:
         with urllib.request.urlopen(call, timeout=120) as answer:
             return json.load(answer)
@@ -180,7 +206,7 @@ def request(config: Config, path: str, body: Optional[bytes] = None, headers: Op
             message = f"HTTP {e.code}"
         raise Refused(e.code, message) from None
     except (OSError, ValueError) as e:
-        raise Problem(f"{config.server} cannot be reached: {getattr(e, 'reason', e)}") from None
+        raise Problem(f"{server} cannot be reached: {getattr(e, 'reason', e)}") from None
 
 
 def utc(text: str) -> datetime:
@@ -211,7 +237,7 @@ def satellites(config: Config) -> List[Satellite]:
     """Orbit data from satpi.org, kept on disk for times without network."""
     if not ORBIT.exists() or time.time() - ORBIT.stat().st_mtime > ORBIT_REFRESH:
         try:
-            data = request(config, "/data/orbit.json")
+            data = request(config.server, "/data/orbit.json")
             ORBIT.parent.mkdir(parents=True, exist_ok=True)
             part = ORBIT.with_suffix(".part")
             part.write_text(json.dumps(data), "utf-8")
@@ -410,7 +436,7 @@ def send_queue(config: Config) -> None:
         headers = {"X-Satpi-Satellite": str(info["satellite"]), "X-Satpi-Start": info["start"], "X-Satpi-End": info["end"],
                    "X-Satpi-Report": json.dumps(info["report"])}
         try:
-            request(config, "/api/upload.php", cadu.read_bytes(), headers)
+            request(config.server, "/api/upload.php", config.station, cadu.read_bytes(), headers)
             target = SENT
             say(f"Sent {path.stem}")
         except Problem as e:
@@ -505,12 +531,14 @@ def command_status(config: Config) -> int:
     check("Radio", config.device in dongles(), f"RTL-SDR {config.device}" if config.device in dongles() else f"RTL-SDR {config.device} not found. Is it plugged in?")
     check("Clock", clock_ok(), "synchronized" if clock_ok() else "not synchronized")
     try:
-        mine = request(config, "/api/station.php")
+        mine = request(config.server, "/api/station.php", config.station)
         check("satpi.org", True, f"{mine['frames']} frames from {mine['passes']} passes, last upload {mine['last'] or 'never'}")
         if mine["error"]:
             check("", False, f"last upload: {mine['error']}")
     except (Problem, Refused) as e:
         check("satpi.org", False, str(e))
+        if KEY.exists():
+            field("Public key", public_key())
     waiting = len(list(QUEUE.glob("*.json")))
     field("Queue", f"{waiting} passes wait for the upload" if waiting else "everything sent", "wait" if waiting else "ok")
     try:
@@ -643,14 +671,9 @@ def command_setup() -> int:
     if not found:
         raise Problem("no RTL-SDR found. Plug it in and run satpi setup again")
 
-    def station_id(text: str) -> str:
-        if not re.fullmatch("[0-9A-F]{5}", text.upper()):
-            raise ValueError("an ID has five characters and looks like 5A791. Ask for yours on https://satpi.org/start.html")
-        return text.upper()
-
-    def secret(text: str) -> str:
-        if not re.fullmatch(r"satpi_[\w-]{20,}", text):
-            raise ValueError("a key starts with satpi_")
+    def mail_address(text: str) -> str:
+        if text and not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", text):
+            raise ValueError("this is not a mail address")
         return text
 
     def device(text: str) -> str:
@@ -658,10 +681,7 @@ def command_setup() -> int:
             raise ValueError(f"not connected. Found: {', '.join(found)}")
         return text
 
-    print("  Station ID and key come from satpi.org.\n")
-    station = ask("Station ID", old.station if old else "", station_id)
-    key = ask("Station key", old.key if old else "", secret)
-    print("\n  Your position stays on this computer. satpi.org gets it rounded to about 10 km.\n")
+    print("  Your position stays on this computer. satpi.org gets it rounded to about 10 km.\n")
     lat = ask("Latitude", str(old.lat) if old else "", number(-90, 90))
     lon = ask("Longitude", str(old.lon) if old else "", number(-180, 180))
     alt = ask("Altitude in meters", f"{old.alt_m:g}" if old else "0", number(-500, 9000))
@@ -672,15 +692,21 @@ def command_setup() -> int:
     bias = ask("Bias-T", ("yes" if old.bias_t else "no") if old else "no", yes_or_no)
     wanted = old.gain if old else FIRST_GAIN
     gain = min(gain_steps(chosen), key=lambda g: abs(g - wanted))
-    config = Config(old.server if old else "https://satpi.org", station, key, lat, lon, alt, old.min_elevation if old else 15.0,
-                    antenna, chosen, gain, bias)
+    who = {}
+    if not old:
+        print("\n  Optional: name and mail address, in case I have to ask you something. Never published.\n")
+        who = {"name": ask("Name"), "mail": ask("Mail address", check=mail_address)}
     print()
+    server = old.server if old else "https://satpi.org"
+    private_key(create=True)
     try:
-        request(config, "/api/station.php")
+        # The same key always gets the same ID
+        station = request(server, "/api/register.php", body=json.dumps({"public_key": public_key(), **who}).encode())["station"]
     except (Problem, Refused) as e:
         raise Problem(f"{e}. Nothing was saved") from None
+    config = Config(server, station, lat, lon, alt, old.min_elevation if old else 15.0, antenna, chosen, gain, bias)
     write_config(config)
-    field("satpi.org", f"knows {station}", "ok")
+    field("Station ID", paint("1", station) + ", yours for good", "ok")
     field("Saved", str(CONFIG), "ok")
     print("\n  Start the station with: " + paint("1", "sudo systemctl restart satpi") + "\n")
     return 0

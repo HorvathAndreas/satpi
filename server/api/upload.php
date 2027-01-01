@@ -11,6 +11,7 @@ const MAX_BYTES = 16 * 1024 * 1024;
 const MAX_WAITING = 40;                 // uploads of one station that are not processed yet
 const LONGEST_PASS = 30 * 60;
 const OLDEST = 7 * 86400;
+const MIN_FREE = 40e9;                  // the disk is shared with other web sites
 
 if ($_SERVER['REQUEST_METHOD'] !== 'POST') refuse(405, 'Use POST');
 $id = station()['id'];
@@ -39,6 +40,7 @@ foreach (['antenna', 'version'] as $name)
 
 if ((int)($_SERVER['CONTENT_LENGTH'] ?? 0) > MAX_BYTES) refuse(413, 'The file is too large');
 $incoming = DATA . '/incoming';
+if (disk_free_space(DATA) < MIN_FREE) refuse(503, 'The server has no space left, the upload will be tried again');
 if (!is_dir($incoming) && !mkdir($incoming, 0700, true)) refuse(500, 'The server cannot store uploads');
 if (count(glob("$incoming/$id-*.json")) >= MAX_WAITING) refuse(429, 'Too many uploads are waiting, try again later');
 

@@ -65,9 +65,9 @@ function open_(id,keep){
 }
 fetch("data/passes.json",{cache:"no-cache"}).then(function(r){return r.json()}).then(function(l){
  list_=l;if(!l.length){$("caption").textContent="No pass has been received yet.";$("latest").hidden=true;return}
- l.slice(0,24).forEach(function(p){
+ l.forEach(function(p){
   var li=el("li"),a=el("a"),i=el("img");a.href="#"+p.id;a.dataset.id=p.id;i.loading="lazy";i.alt="";i.src="passes/"+p.id+"/"+p.main+"-small.webp?"+p.version;
-  a.append(i,when(p.start,{day:"numeric",month:"short",hour:"2-digit",minute:"2-digit"}),el("small",p.satellite.slice(9)+", "+p.complete+"%"),el("small",p.stations.length===1?p.stations[0]:p.stations.length+" stations"));
+  a.append(i,when(p.start,{day:"numeric",month:"short",year:"numeric",hour:"2-digit",minute:"2-digit"}),el("small",p.satellite.slice(9)+", "+p.complete+"%"),el("small",p.stations.length===1?p.stations[0]:p.stations.length+" stations"));
   a.addEventListener("click",function(e){e.preventDefault();history.replaceState(null,"","#"+p.id);open_(p.id)});li.append(a);$("passes").append(li)});
  var wanted=l.find(function(p){return p.id===location.hash.slice(1)}),recent=l.filter(function(p){return Date.now()-new Date(p.start)<864e5}),best=(recent.length?recent:l.slice(0,1)).reduce(function(a,b){return b.frames>a.frames?b:a});
  return open_((wanted||best).id,true)

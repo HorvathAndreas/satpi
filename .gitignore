@@ -2,3 +2,4 @@ __pycache__/
 station/bin/
 station/data/
 station/config.ini
+station/station.key
