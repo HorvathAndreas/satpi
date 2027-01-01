@@ -61,6 +61,7 @@ ORBIT_REFRESH = 6 * 3600
 ORBIT_OLD_DAYS = 14
 KEEP_SENT_DAYS = 7
 SERVICE = "satpi.service"
+FIRST_GAIN = 34.0                   # good for most sticks, satpi gain finds the best one
 GAIN_ELEVATION = 40                 # the gain is measured on a good pass
 GAIN_MARGIN = timedelta(seconds=60)
 GAIN_FREE_BYTES = 12e9
@@ -304,6 +305,14 @@ def radio_command(config: Config, frequency: int, seconds: float) -> List[str]:
             "--duration", f"{seconds:.0f}"] + (["--bias-t"] if config.bias_t else [])
 
 
+def gain_steps(device: str) -> List[float]:
+    """Every tuner has its own steps and accepts no other gains."""
+    steps = subprocess.run([str(RECEIVER), "--device", device, "--list-gains"], capture_output=True, text=True)
+    if steps.returncode:
+        raise radio_problem(steps.stderr)
+    return [float(g) for g in steps.stdout.split()]
+
+
 def radio_problem(messages: str) -> Problem:
     errors = [line for line in messages.splitlines() if line.startswith("Error")]
     return Problem(errors[-1][7:] if errors else "the radio stopped")
@@ -373,10 +382,7 @@ def measure_gain(config: Config, p: Pass) -> None:
         if shutil.disk_usage(DATA).free < GAIN_FREE_BYTES:
             raise Problem(f"not enough free space, {GAIN_FREE_BYTES / 1e9:.0f} GB are needed")
         seconds = (p.end + GAIN_MARGIN - datetime.now(timezone.utc)).total_seconds()
-        steps = subprocess.run([str(RECEIVER), "--device", config.device, "--list-gains"], capture_output=True, text=True)
-        if steps.returncode:
-            raise radio_problem(steps.stderr)
-        gains = ",".join(f"{g:.1f}" for g in measure.gains_to_try([float(g) for g in steps.stdout.split()], config.gain))
+        gains = ",".join(f"{g:.1f}" for g in measure.gains_to_try(gain_steps(config.device), config.gain))
         radio = subprocess.run(radio_command(config, p.satellite.frequency, seconds)
                                + ["--gain-sweep", gains, "--output", str(iq)], capture_output=True, text=True)
         if radio.returncode == 1:
@@ -664,8 +670,10 @@ def command_setup() -> int:
     chosen = ask("Serial number of the RTL-SDR", old.device if old and old.device in found else found[0], device)
     print("\n  Bias-T puts 5 V on the antenna cable. Only say yes if your amplifier needs it.\n")
     bias = ask("Bias-T", ("yes" if old.bias_t else "no") if old else "no", yes_or_no)
+    wanted = old.gain if old else FIRST_GAIN
+    gain = min(gain_steps(chosen), key=lambda g: abs(g - wanted))
     config = Config(old.server if old else "https://satpi.org", station, key, lat, lon, alt, old.min_elevation if old else 15.0,
-                    antenna, chosen, old.gain if old else 38.6, bias)
+                    antenna, chosen, gain, bias)
     print()
     try:
         request(config, "/api/station.php")
