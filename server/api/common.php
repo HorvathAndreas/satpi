@@ -29,6 +29,14 @@ function from_header(string $name): string {
     return $_SERVER["HTTP_X_SATPI_$name"] ?? '';
 }
 
+/** File with the content: the uploaded frames or the plain body. Firewalls often block large plain bodies. */
+function body(): string {
+    $file = $_FILES['frames'] ?? null;
+    if ($file === null) return 'php://input';
+    if ($file['error'] !== UPLOAD_ERR_OK || !is_uploaded_file($file['tmp_name'])) refuse(400, 'The upload is incomplete');
+    return $file['tmp_name'];
+}
+
 /** Was this request signed with the private key that belongs to $public? */
 function signed(string $public): bool {
     $key = base64_decode($public, true);
@@ -37,7 +45,7 @@ function signed(string $public): bool {
     if ($signature === false || strlen($signature) !== SODIUM_CRYPTO_SIGN_BYTES) return false;
     $message = implode("\n", ['satpi', $_SERVER['REQUEST_METHOD'], parse_url($_SERVER['REQUEST_URI'], PHP_URL_PATH),
         from_header('TIME'), from_header('STATION'), from_header('SATELLITE'), from_header('START'), from_header('END'),
-        from_header('REPORT'), hash_file('sha256', 'php://input')]);
+        from_header('REPORT'), hash_file('sha256', body())]);
     return sodium_crypto_sign_verify_detached($signature, $message, $key);
 }
 

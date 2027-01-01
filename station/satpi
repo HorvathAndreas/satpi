@@ -184,7 +184,7 @@ def public_key() -> str:
     return base64.b64encode(private_key().public_key().public_bytes_raw()).decode()
 
 
-def request(server: str, path: str, station: str = "", body: Optional[bytes] = None, headers: Optional[Dict[str, str]] = None) -> Dict[str, Any]:
+def request(server: str, path: str, station: str = "", body: Optional[bytes] = None, headers: Optional[Dict[str, str]] = None, frames: bool = False) -> Dict[str, Any]:
     """Call satpi.org. What is signed: see server/api/common.php."""
     every = {"User-Agent": f"satpi/{VERSION}", **(headers or {})}
     if path.startswith("/api/"):
@@ -193,8 +193,13 @@ def request(server: str, path: str, station: str = "", body: Optional[bytes] = N
         lines += [every.get(f"X-Satpi-{name}", "") for name in ("Time", "Station", "Satellite", "Start", "End", "Report")]
         lines.append(hashlib.sha256(body or b"").hexdigest())
         every["X-Satpi-Signature"] = base64.b64encode(private_key().sign("\n".join(lines).encode())).decode()
-    if body is not None:
-        every["Content-Type"] = "application/octet-stream"
+    if frames:                                          # like a file in a web form, firewalls know that
+        limit = os.urandom(16).hex()
+        every["Content-Type"] = f"multipart/form-data; boundary={limit}"
+        body = (f'--{limit}\r\nContent-Disposition: form-data; name="frames"; filename="frames.cadu"\r\n'
+                "Content-Type: application/octet-stream\r\n\r\n").encode() + body + f"\r\n--{limit}--\r\n".encode()
+    elif body is not None:
+        every["Content-Type"] = "application/json"
     call = urllib.request.Request(server + path, data=body, headers=every)
     try:
         with urllib.request.urlopen(call, timeout=120) as answer:
@@ -436,7 +441,7 @@ def send_queue(config: Config) -> None:
         headers = {"X-Satpi-Satellite": str(info["satellite"]), "X-Satpi-Start": info["start"], "X-Satpi-End": info["end"],
                    "X-Satpi-Report": json.dumps(info["report"])}
         try:
-            request(config.server, "/api/upload.php", config.station, cadu.read_bytes(), headers)
+            request(config.server, "/api/upload.php", config.station, cadu.read_bytes(), headers, frames=True)
             target = SENT
             say(f"Sent {path.stem}")
         except Problem as e:

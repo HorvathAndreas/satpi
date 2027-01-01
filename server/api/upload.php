@@ -1,7 +1,7 @@
 <?php
 // satpi server: takes the frames of one pass from a station
 //
-// The body is the CADU file, empty if the station heard nothing. The file is
+// The file "frames" is a CADU file, empty if the station heard nothing. It is
 // only stored here. The worker checks every frame before it uses it.
 declare(strict_types=1);
 require __DIR__ . '/common.php';
@@ -38,27 +38,19 @@ foreach (['lat' => 90, 'lon' => 180, 'snr' => 60, 'gain' => 60] as $name => $lim
 foreach (['antenna', 'version'] as $name)
     if (is_string($sent[$name] ?? null)) $report[$name] = mb_substr(preg_replace('/[^\p{L}\p{N} .,+()\/-]/u', '', $sent[$name]) ?? '', 0, 40);
 
-if ((int)($_SERVER['CONTENT_LENGTH'] ?? 0) > MAX_BYTES) refuse(413, 'The file is too large');
+if (!isset($_FILES['frames'])) refuse(400, 'The frames are missing');
+$frames = body();
+$size = (int)filesize($frames);
+if ($size > MAX_BYTES) refuse(413, 'The file is too large');
+if ($size % FRAME !== 0) refuse(400, 'The size is not a multiple of 1024 bytes');
+if ($size > 0 && file_get_contents($frames, false, null, 0, 4) !== "\x1a\xcf\xfc\x1d") refuse(400, 'This is not a CADU file');
 $incoming = DATA . '/incoming';
 if (disk_free_space(DATA) < MIN_FREE) refuse(503, 'The server has no space left, the upload will be tried again');
 if (!is_dir($incoming) && !mkdir($incoming, 0700, true)) refuse(500, 'The server cannot store uploads');
 if (count(glob("$incoming/$id-*.json")) >= MAX_WAITING) refuse(429, 'Too many uploads are waiting, try again later');
 
 $name = $incoming . '/' . $id . '-' . bin2hex(random_bytes(8));
-$in = fopen('php://input', 'rb');
-$out = fopen("$name.part", 'xb');
-$size = $in && $out ? stream_copy_to_stream($in, $out, MAX_BYTES + 1) : false;
-if ($size === false || !fclose($out)) { @unlink("$name.part"); refuse(500, 'The server could not store the upload'); }
-$first = (string)file_get_contents("$name.part", false, null, 0, 4);
-$problem = match (true) {
-    $size !== (int)($_SERVER['CONTENT_LENGTH'] ?? 0) => 'The upload is incomplete',
-    $size % FRAME !== 0 => 'The size is not a multiple of 1024 bytes',
-    $size > 0 && $first !== "\x1a\xcf\xfc\x1d" => 'This is not a CADU file',
-    default => null,
-};
-if ($problem !== null) { unlink("$name.part"); refuse(400, $problem); }
-
-rename("$name.part", "$name.cadu");
+if (!move_uploaded_file($frames, "$name.cadu")) refuse(500, 'The server could not store the upload');
 // The worker looks for the .json file, so it comes last
 $info = ['station' => $id, 'satellite' => (int)$satellite, 'start' => gmdate('Y-m-d\TH:i:s\Z', $start), 'end' => gmdate('Y-m-d\TH:i:s\Z', $end),
          'received' => gmdate('Y-m-d\TH:i:s\Z'), 'report' => (object)$report];
