@@ -15,9 +15,9 @@ cp -r "$here/satpi_server" "$here/requirements.txt" "$here/update.sh" "$root/sat
 cp "$here"/api/*.php "$here/api/.user.ini" "$root/httpdocs/api/"
 cp -r "$here"/www/. "$root/httpdocs/"
 printf -v now '%(%s)T'
-for page in index start; do                                     # new addresses, so that no cache shows old files
-    html=$(<"$here/www/$page.html")
-    printf '%s\n' "${html//'?v=0'/"?v=$now"}" > "$root/httpdocs/$page.html"
+for page in "$here"/www/*.html; do                                     # new addresses, so that no cache shows old files
+    html=$(<"$page")
+    printf '%s\n' "${html//'?v=0'/"?v=$now"}" > "$root/httpdocs/${page##*/}"
 done
 cp "$here/../station/install.sh" "$root/httpdocs/install"      # web servers often block files ending in .sh
 

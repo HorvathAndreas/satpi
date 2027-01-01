@@ -1,0 +1,41 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Live map: where are the METEOR-M satellites?</title>
+<meta name="description" content="Live position of the weather satellites METEOR-M N2-3 and N2-4, and their next passes over your location.">
+<link rel="stylesheet" href="style.css?v=0">
+</head>
+<body>
+<header class="bar-top"><div class="top"><a class="name" href="./">satpi</a><nav aria-label="Pages"><a href="./">Pictures</a><a href="map.html" aria-current="page">Live map</a><a href="how.html">How it works</a><a href="satellites.html">The satellites</a><a href="hardware.html">Hardware</a><a href="about.html">About</a><a href="start.html">Start here</a></nav></div></header>
+<main class="more sub-page">
+<section id="live-map">
+  <h1>Where are they right now?</h1>
+  <p class="intro">Anyone inside a bright area could receive that satellite at this moment. The lines show where each one goes during its next orbit, about 101 minutes.</p>
+  <canvas id="map" role="img" aria-label="World map with the current position, reception area and next orbit of METEOR-M N2-3 and N2-4"></canvas>
+  <div class="under mono" id="live"><span><b>METEOR-M N2-3</b><span id="s0"></span></span><span><b>METEOR-M N2-4</b><span id="s1"></span></span></div>
+  <div class="next">
+   <div>
+    <h2>Next passes over your location</h2>
+    <form id="where">
+     <label>Latitude<input id="lat" type="number" min="-90" max="90" step="any" value="47.6"></label>
+     <label>Longitude<input id="lon" type="number" min="-180" max="180" step="any" value="9"></label>
+     <button type="submit">Show passes</button><button type="button" id="geo">Use my location</button>
+    </form>
+    <p class="small" id="msg" role="status">Passes over Switzerland. Enter your own location.</p>
+    <p class="small">Your location stays in your browser. It is never sent anywhere.</p>
+   </div>
+   <div>
+    <table><thead><tr><th scope="col">Satellite</th><th scope="col">Rises, your clock</th><th scope="col">Highest</th><th scope="col">Lasts</th></tr></thead><tbody id="rows"></tbody></table>
+    <p class="small" id="none" hidden>No pass above 15° in the next 28 hours.</p>
+    <p class="small">Only passes that climb above 15°. Orbit data: <span id="epoch">loading</span>.</p>
+   </div>
+  </div>
+ </section>
+</main>
+<footer><div><p>satpi is a private, non-commercial project by Andreas Horvath, Switzerland: <a href="mailto:info@andreas-horvath.ch">info@andreas-horvath.ch</a>. It has no connection with the operators of the METEOR-M satellites. Do not rely on these pictures for your safety.</p><p>73 and clear skies. Or cloudy ones, they look better from above.</p></div></footer>
+<script src="js/satellite.min.js?v=0"></script>
+<script src="js/map.js?v=0"></script>
+</body>
+</html>

@@ -13,7 +13,7 @@
  <div class="side">
   <header class="top">
    <a class="name" href="#pass">satpi</a>
-   <nav aria-label="Page"><a href="#live-map">Live map</a><a href="#merge">How it works</a><a href="#about">About</a><a href="start.html">Start here</a></nav>
+   <nav aria-label="Pages"><a href="./" aria-current="page">Pictures</a><a href="map.html">Live map</a><a href="how.html">How it works</a><a href="satellites.html">The satellites</a><a href="hardware.html">Hardware</a><a href="about.html">About</a><a href="start.html">Start here</a></nav>
   </header>
   <div class="hero">
    <h1>Together we get the big picture</h1>
@@ -42,92 +42,13 @@
   <ul class="latest" id="passes"></ul>
  </section>
 
- <section id="live-map">
-  <h2>Where are they right now?</h2>
-  <p class="intro">Anyone inside a bright area could receive that satellite at this moment. The lines show where each one goes during its next orbit, about 101 minutes. The position is computed in your browser, once a second.</p>
-  <canvas id="map" role="img" aria-label="World map with the current position, reception area and next orbit of METEOR-M N2-3 and N2-4"></canvas>
-  <div class="under mono" id="live"><span><b>N2-3</b><span id="s0"></span></span><span><b>N2-4</b><span id="s1"></span></span></div>
-  <div class="next">
-   <div>
-    <h3>Next passes over your location</h3>
-    <form id="where">
-     <label>Latitude<input id="lat" type="number" min="-90" max="90" step="any" value="47.6"></label>
-     <label>Longitude<input id="lon" type="number" min="-180" max="180" step="any" value="9"></label>
-     <button type="submit">Show passes</button><button type="button" id="geo">Use my location</button>
-    </form>
-    <p class="small" id="msg" role="status">Passes over Switzerland. Enter your own location.</p>
-    <p class="small">Your location stays in your browser. It is never sent anywhere.</p>
-   </div>
-   <div>
-    <table><thead><tr><th scope="col">Satellite</th><th scope="col">Rises, your clock</th><th scope="col">Highest</th><th scope="col">Lasts</th></tr></thead><tbody id="rows"></tbody></table>
-    <p class="small" id="none" hidden>No pass above 15° in the next 28 hours.</p>
-    <p class="small">Only passes that climb above 15°. Orbit data: <span id="epoch">loading</span>.</p>
-   </div>
-  </div>
- </section>
-
- <section id="merge">
-  <h2>Every frame has a serial number. That’s the key to merging.</h2>
-  <p class="intro">The satellite scans the Earth line by line, compresses the picture much like a JPEG and cuts the data into frames of 1,024 bytes. All of them are built the same way. This is one that METEOR-M N2-4 sent on 1 January 2027:</p>
-  <pre class="hex" tabindex="0" aria-label="Start and end of frame 5,980,276 in hexadecimal"><span class="f1">1a cf fc 1d</span> <span class="f2">40 05</span> <span class="f3">5b 40 74</span> <span class="f4">00 00 00</span> <span class="f5">00 dc</span> <span class="f6">80 32 38 e7 24 0c 73 ee 3f fd
-7c d6 e4 4b 6f 02 2c ae e6 47 92 22 11 36 b0 d8 c4 9c 1c fd 08 3f f0 2f …</span>
-<span class="f7">… f9 79 0e 38 74 34 dd 3c 2c 99 fb 78 cb 1c 93 99</span></pre>
-  <dl class="fields">
-   <div><dt class="f1">1a cf fc 1d</dt><dd>Sync marker. “A frame starts here.” The same four bytes on countless spacecraft.</dd></div>
-   <div><dt class="f2">40 05</dt><dd>Virtual channel 5, the one that carries the pictures.</dd></div>
-   <div><dt class="f3">5b 40 74</dt><dd>The serial number: frame 5,980,276. Two stations that missed different numbers can help each other out.</dd></div>
-   <div><dt class="f5">00 dc</dt><dd>The next data packet begins 220 bytes further in. Packets ignore frame borders.</dd></div>
-   <div><dt class="f6">80 32 38 …</dt><dd>882 bytes of picture, compressed much like a JPEG.</dd></div>
-   <div><dt class="f7">… 1c 93 99</dt><dd>128 bytes of Reed-Solomon parity. They repair up to 64 broken bytes. Beyond repair, the frame goes in the bin.</dd></div>
-  </dl>
-  <h3 class="sub">From radio to picture</h3>
-  <ol class="steps">
-   <li><b>Demodulate.</b> The satellite sends 72,000 symbols a second on 137.9 MHz, two bits in each (OQPSK). The station follows the carrier, which Doppler shifts by about 3 kHz, and turns the wave into bits. Noisy ones, so each comes with a guess how sure it is.</li>
-   <li><b>Viterbi.</b> For every bit of data the satellite sends two, mixed from the last seven. The Viterbi algorithm finds the message that fits best to what was heard. Most errors end here.</li>
-   <li><b>Find the frames.</b> The sync marker shows where each one starts. Then the scrambling comes off: a fixed pseudo-random pattern that keeps the signal from getting monotonous. XOR it once more and it is gone.</li>
-   <li><b>Repair.</b> Reed-Solomon fixes the remaining broken bytes, or notices that it cannot. Only frames that are right go to satpi.org, so copies from different stations are identical down to the last bit.</li>
-   <li><b>Merge.</b> satpi.org sorts the frames of all stations by serial number. What one station missed, another one may have.</li>
-   <li><b>Unpack.</b> The 882-byte pieces form one long stream of packets. Each packet is a strip of 112 × 8 pixels in one channel, plus the time it was taken. Huffman decoding and an inverse cosine transform, the maths behind JPEG, bring back the pixels. Fourteen strips side by side make the full width of 1,568.</li>
-  </ol>
- </section>
-
- <section class="duo">
-  <div>
-   <h2>What a merge looks like</h2>
-   <p class="intro">After each pass, satpi.org checks the parity of every frame, compares serial numbers and fills in what is missing. These are the numbers of the pass on 1 January 2027, 03:28 UTC.</p>
-  </div>
-  <pre tabindex="0"><span class="y">METEOR-M N2-4</span>  2027-01-01 03:28 UTC
-
-  <span class="d">5A791</span>    5087 frames   706 of them nobody else had
-  <span class="d">85F44</span>    5556 frames  1175 of them nobody else had
-  <span class="d">merged</span>   <span class="g">6262 frames</span>  <span class="g">+23.1%</span> for 5A791
-
-<span class="y">signal-to-noise, start to end of the recording</span>
-  <span class="d">5A791</span>    ··············▂▂▃▃▂▄▅▅▆▇▇████▇▇▇▆▇▇▇▇▇▆▇▇▇▆▆▆▅▂▂▂········
-  <span class="d">85F44</span>    ·······▂▄▄▅▅▆▅▅▄▆▇▇▇███▇████▇▆▇████▇▆▆▄▆▆▆▃▂▂··········</pre>
- </section>
-
- <section id="build">
-  <h2>Build your own ground station</h2>
-  <p class="intro">You only listen, you never transmit, and you do not need to understand Viterbi decoding. The software waits for the next pass, records, decodes and sends the frames by itself. satpi.org makes the pictures.</p>
-  <div class="photos">
-   <figure><img src="img/station-v-dipole.webp" alt="Two metal rods forming a V on a small wooden board, clamped to a pole" loading="lazy"><figcaption>Station 85F44 listens with a home-made V-dipole: two rods, a piece of wood and a flexible tripod.</figcaption></figure>
-   <figure><img src="img/station-qfh.webp" alt="Antenna of curved wires twisted around a black tube against a grey sky" loading="lazy"><figcaption>Station 5A791 uses a QFH antenna. The twisted wires match the spin of the radio waves.</figcaption></figure>
-   <figure><img src="img/station-rtl-sdr.webp" alt="Two black RTL-SDR USB receivers in an open hand" loading="lazy"><figcaption>RTL-SDR sticks turn radio into 2.4 million samples per second.</figcaption></figure>
-   <figure><img src="img/station-inside.webp" alt="Raspberry Pi 5 with fan and an RTL-SDR stick plugged in, inside a grey box" loading="lazy"><figcaption>A Raspberry Pi 5 does everything else, in a weatherproof box next to the antenna.</figcaption></figure>
-  </div>
-  <dl class="parts">
-   <div><dt>Raspberry Pi 5</dt><dd>It decodes live while it records.</dd></div>
-   <div><dt>RTL-SDR stick</dt><dd>A radio receiver for the USB port. Almost any stick with the RTL2832U chip works. I recommend the V4 of the brand RTL-SDR Blog.</dd></div>
-   <div><dt>V-dipole</dt><dd>Two rods of about 53 cm, a quarter wavelength, 120° apart and level with the ground. The best place to start.</dd></div>
-   <div><dt>Filtered amplifier</dt><dd>Optional. I use a SAWbird NOAA, which lets 137 MHz through and keeps strong neighbours out.</dd></div>
-   <div><dt>Power supply</dt><dd>The USB-C supply made for the Raspberry Pi, kept dry. Or Power over Ethernet with a PoE HAT: then one cable brings power and network to the antenna. Leave mains wiring inside a box to an electrician.</dd></div>
-   <div><dt>Network</dt><dd>WLAN or LAN, both work. Only the frames travel, about 5 MB for a good pass.</dd></div>
-  </dl>
-  <div class="world">
-   <div><h3>Where to put the antenna</h3><p>Where it sees the most sky. Roof or garden is best, a balcony works too. Every house, hill or tree in the way cuts a piece off the picture. Mount the V-dipole level, with its open side to the north or south, because the satellites pass from pole to pole.</p></div>
-   <div><h3>Keep your distance from noise</h3><p>Solar inverters, LED lamps, screens and cheap chargers drown out the satellite. A few meters can change everything. <code>satpi noise</code> shows the interference live while you move the antenna around. And keep the cable to the stick short.</p></div>
-   <div><h3>What it costs</h3><p>About 180 to 230 US dollars if you buy everything new (end of 2026): around 80 for a Raspberry Pi 5 with 2 GB, 55 for the stick with a small dipole set, the rest for waterproof box, power supply, SD card and cables. The amplifier comes on top. satpi itself is free. <a href="start.html">Shopping list</a></p></div>
+ <section id="more">
+  <h2>Look behind the picture</h2>
+  <div class="cards">
+   <div><h3><a href="how.html">How it works</a></h3><p>From a radio wave to a picture: why many stations see more than one, and what is inside a frame.</p></div>
+   <div><h3><a href="map.html">Live map</a></h3><p>Where the two satellites are right now, and when they fly over your location.</p></div>
+   <div><h3><a href="satellites.html">The satellites</a></h3><p>Who operates METEOR-M, what the satellites do up there and when they were launched.</p></div>
+   <div><h3><a href="hardware.html">Hardware</a></h3><p>What a station consists of, where to get the parts and what they cost.</p></div>
   </div>
  </section>
 
@@ -141,21 +62,6 @@
   </div>
  </section>
 
- <section class="duo" id="about">
-  <div>
-   <h2>Who is behind satpi?</h2>
-   <img class="me" src="img/andreas.webp" width="880" height="1100" alt="Andreas Horvath at the workbench in his workshop" loading="lazy">
-  </div>
-  <div>
-   <p>Hi, I am Andreas Horvath from Switzerland, an Information Security Engineer by profession. On 7 March 2026 I clamped two rods to a barbecue tripod on a hill and decoded my first satellite signal. Three weeks later the first version of satpi was online.</p>
-   <p>Then a second antenna joined the first one on my balcony mast. Each of them missed different parts of the same picture. Every frame has a serial number, so why not let them help each other out? That worked so well that my balcony is no longer big enough. That is why satpi is now open to everybody.</p>
-   <p>When I am not listening to space, I am under water, without a tank: I am also a freediving instructor. Radio reception down there is terrible. 😄</p>
-   <p>Questions, ideas, a picture of your antenna? <a href="mailto:info@andreas-horvath.ch?subject=satpi">Write to me</a>.</p>
-   <h3 class="sub">How it all started</h3>
-   <video class="first" controls playsinline preload="none" width="720" height="1280" poster="img/how-it-all-started.webp" aria-label="Video without sound, 35 seconds: the antenna on a barbecue tripod, the laptop on a picnic table and the first signal on its screen"><source src="img/how-it-all-started.mp4" type="video/mp4"></video>
-  </div>
- </section>
-
  <section class="duo end">
   <h2 id="join">There is still a piece missing. Yours.</h2>
   <div>
@@ -166,7 +72,6 @@
 </div>
 </main>
 <footer><div><p>satpi is a private, non-commercial project by Andreas Horvath, Switzerland: <a href="mailto:info@andreas-horvath.ch">info@andreas-horvath.ch</a>. It has no connection with the operators of the METEOR-M satellites. Do not rely on these pictures for your safety.</p><p>73 and clear skies. Or cloudy ones, they look better from above.</p></div></footer>
-<script src="js/satellite.min.js?v=0"></script>
-<script src="js/app.js?v=0"></script>
+<script src="js/pictures.js?v=0"></script>
 </body>
 </html>

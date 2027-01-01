@@ -8,39 +8,23 @@
 <link rel="stylesheet" href="style.css?v=0">
 </head>
 <body>
+<header class="bar-top"><div class="top"><a class="name" href="./">satpi</a><nav aria-label="Pages"><a href="./">Pictures</a><a href="map.html">Live map</a><a href="how.html">How it works</a><a href="satellites.html">The satellites</a><a href="hardware.html">Hardware</a><a href="about.html">About</a><a href="start.html" aria-current="page">Start here</a></nav></div></header>
 <div class="page">
-<header class="top"><a class="name" href="./">satpi</a><nav aria-label="Page"><a href="./">Pictures</a><a href="./#live-map">Live map</a></nav></header>
 <main>
 <h1>Start here</h1>
 <p class="lede">In one afternoon you build a station that catches weather satellites by itself. Your station only listens. The pictures are made on satpi.org, from your frames and those of everybody else.</p>
 
 <h2>1. Get the parts</h2>
-<p>All of it new costs about 180 to 230 US dollars without the amplifier and the RTC battery (end of 2026), the box and the outdoor cable included. You also need WLAN or LAN at the place of the station.</p>
-<table class="shop"><thead><tr><th scope="col">Part</th><th scope="col">What to look for</th><th scope="col">Where</th></tr></thead><tbody>
-<tr><th scope="row">Raspberry Pi 5</th><td>2 GB of memory are enough</td><td><a href="https://www.amazon.de/s?k=Raspberry+Pi+5+2GB" target="_blank" rel="noopener">Amazon</a><br><a href="https://www.aliexpress.com/w/wholesale-raspberry-pi-5-2gb.html" target="_blank" rel="noopener">AliExpress</a></td></tr>
-<tr><th scope="row">Cooler with fan</th><td>The Active Cooler made for the Raspberry Pi 5, heat sink and fan in one. In a closed box it needs it. Many PoE HATs bring their own fan</td><td><a href="https://www.amazon.de/s?k=Raspberry+Pi+5+Active+Cooler" target="_blank" rel="noopener">Amazon</a><br><a href="https://www.aliexpress.com/w/wholesale-raspberry-pi-5-active-cooler.html" target="_blank" rel="noopener">AliExpress</a></td></tr>
-<tr><th scope="row">RTC battery</th><td>Optional. Keeps the clock of the Raspberry Pi 5 running during a power cut. Take the original one, a rechargeable ML-2020 with plug</td><td><a href="https://www.amazon.de/s?k=Raspberry+Pi+5+RTC+Battery+ML2020" target="_blank" rel="noopener">Amazon</a><br><a href="https://www.aliexpress.com/w/wholesale-raspberry-pi-5-rtc-battery.html" target="_blank" rel="noopener">AliExpress</a></td></tr>
-<tr><th scope="row">SD card</th><td>16 GB or more, a known brand</td><td><a href="https://www.amazon.de/s?k=microSD+32GB+A1" target="_blank" rel="noopener">Amazon</a><br><a href="https://www.aliexpress.com/w/wholesale-microsd-32gb-a1.html" target="_blank" rel="noopener">AliExpress</a></td></tr>
-<tr><th scope="row">RTL-SDR stick</th><td>Almost any with the RTL2832U chip. I recommend the V4 of the brand RTL-SDR Blog, here as a set with a telescopic dipole</td><td><a href="https://www.amazon.de/dp/B0CD7558GT" target="_blank" rel="noopener">Amazon</a><br><a href="https://www.aliexpress.com/store/1101427871" target="_blank" rel="noopener">AliExpress</a> (shop of the maker)</td></tr>
-<tr><th scope="row">V-dipole</th><td>In the set above. Or this board with two telescopic rods, pulled out to 53 cm</td><td><a href="https://www.amazon.de/dp/B0DTGPMZS8" target="_blank" rel="noopener">Amazon</a><br><a href="https://www.aliexpress.com/w/wholesale-v-dipole-antenna-137mhz-sma.html" target="_blank" rel="noopener">AliExpress</a></td></tr>
-<tr><th scope="row">Antenna cable</th><td>SMA on both ends, as short as possible</td><td><a href="https://www.amazon.de/s?k=SMA+Kabel+RG58+Stecker+Stecker" target="_blank" rel="noopener">Amazon</a><br><a href="https://www.aliexpress.com/w/wholesale-sma-male-to-male-cable-rg58.html" target="_blank" rel="noopener">AliExpress</a></td></tr>
-<tr><th scope="row">Waterproof box</th><td>IP66, about 22 × 17 × 11 cm, with sealed cable entries. Raspberry Pi, power supply and the plug fit in</td><td><a href="https://www.amazon.de/dp/B0DNSW4X1D" target="_blank" rel="noopener">Amazon</a><br><a href="https://www.aliexpress.com/w/wholesale-ip66-waterproof-junction-box-220x170x110.html" target="_blank" rel="noopener">AliExpress</a></td></tr>
-<tr><th scope="row">Power supply</th><td>The 27 W supply made for the Raspberry Pi 5</td><td><a href="https://www.amazon.de/dp/B0CM46P7MC" target="_blank" rel="noopener">Amazon</a></td></tr>
-<tr><th scope="row">Outdoor power cable</th><td>Rubber cable H07RN-F, IP44. This one has a European plug (Schuko)</td><td><a href="https://www.amazon.de/dp/B08394CLJ8" target="_blank" rel="noopener">Amazon</a></td></tr>
-<tr><th scope="row">or Power over Ethernet</th><td>PoE HAT for the Raspberry Pi 5 and a PoE switch or injector. Replaces power supply and power cable</td><td><a href="https://www.amazon.de/s?k=PoE+HAT+Raspberry+Pi+5" target="_blank" rel="noopener">Amazon</a><br><a href="https://www.aliexpress.com/w/wholesale-poe-hat-raspberry-pi-5.html" target="_blank" rel="noopener">AliExpress</a></td></tr>
-<tr><th scope="row">Filtered amplifier</th><td>Optional, try without it first. For example the SAWbird+ NOAA for 137 MHz</td><td><a href="https://www.amazon.de/dp/B07TWPR871" target="_blank" rel="noopener">Amazon</a><br><a href="https://www.aliexpress.com/w/wholesale-137mhz-lna-saw-filter.html" target="_blank" rel="noopener">AliExpress</a></td></tr>
-</tbody></table>
-<p>The links are examples or searches, and I earn nothing with them. The Amazon links go to amazon.de, other countries have the same parts. Buy the two mains parts from a shop in your country, with the right plug and a test mark.</p>
+<p>Raspberry Pi 5, RTL-SDR stick, antenna, cable, waterproof case and power supply: about 170 to 215 EUR or 180 to 230 USD if everything is new. <a href="hardware.html#parts">The parts list</a> says what to look for and where to get it.</p>
 
 <h2>2. Put up the antenna</h2>
-<img src="img/station-v-dipole.webp" alt="Two rods forming a V on a small board, clamped to a pole">
-<p>Spread the two rods to a V of 120° and mount it level with the ground, with the open side to the north or south. One rod goes to the core of the cable, the other one to its shield.</p>
 <ul>
-<li>The more open sky, the better. A balcony works, a roof or garden is better.</li>
-<li>Keep away from solar inverters, LED lamps, screens and cheap chargers. They are often noisy at this frequency.</li>
-<li>A short cable between antenna and stick loses less signal.</li>
+<li><b>See as much sky as possible.</b> Roof or garden is best, a balcony works too. Every house, hill or tree in the way cuts a piece off the picture.</li>
+<li><b>Mount the V-dipole level with the ground.</b> The rods form a V of 120°, its open side to the north or south, because the satellites pass from pole to pole. One rod goes to the core of the cable, the other one to its shield. A QFH simply stands upright.</li>
+<li><b>Keep your distance from noise.</b> Solar inverters, LED lamps, screens and cheap chargers drown out the satellite. A few meters can change everything.</li>
+<li><b>Keep the cable short.</b> Every meter between antenna and stick costs signal.</li>
 </ul>
-<div class="warn"><p>Stay well away from power lines, secure yourself when you work at height, and take the antenna down or disconnect it in a thunderstorm. Plug the power supply into the outdoor cable inside the waterproof box, lead the cables out at the bottom, and use a socket with a residual-current device (30 mA). Anything that means wiring mains voltage yourself is work for an electrician.</p></div>
+<div class="warn"><p>Stay well away from power lines, secure yourself when you work at height, and take the antenna down or disconnect it in a thunderstorm. Plug the power supply into the outdoor cable inside the waterproof case, lead the cables out at the bottom, and use a socket with a residual-current device (30 mA). Anything that means wiring mains voltage yourself is work for an electrician.</p></div>
 
 <h2>3. Prepare the SD card</h2>
 <p>Install <a href="https://www.raspberrypi.com/software/">Raspberry Pi Imager</a> on your computer. Choose your model and <b>Raspberry Pi OS Lite (64-bit)</b>. In the settings, enter a host name, a user name with password and your WLAN, and switch on SSH. Write the card, put it into the Raspberry Pi, plug in the RTL-SDR stick and switch it on.</p>
@@ -90,5 +74,6 @@ satpi gain</pre>
 <p>Public are the station ID, the antenna, the position rounded to about 10 km and the frames you received. Name and mail address are optional. I only use them to reach you, and they are never published. Write to me and I delete your station.</p>
 </main>
 </div>
+<footer><div><p>satpi is a private, non-commercial project by Andreas Horvath, Switzerland: <a href="mailto:info@andreas-horvath.ch">info@andreas-horvath.ch</a>. It has no connection with the operators of the METEOR-M satellites. Do not rely on these pictures for your safety.</p><p>73 and clear skies. Or cloudy ones, they look better from above.</p></div></footer>
 </body>
 </html>

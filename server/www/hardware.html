@@ -1,0 +1,70 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Hardware: what a satpi station needs</title>
+<meta name="description" content="Parts list for a METEOR-M weather satellite station with Raspberry Pi and RTL-SDR: V-dipole or QFH antenna, LNA, waterproof case, PoE, cooling and cost in EUR and USD.">
+<link rel="stylesheet" href="style.css?v=0">
+</head>
+<body>
+<header class="bar-top"><div class="top"><a class="name" href="./">satpi</a><nav aria-label="Pages"><a href="./">Pictures</a><a href="map.html">Live map</a><a href="how.html">How it works</a><a href="satellites.html">The satellites</a><a href="hardware.html" aria-current="page">Hardware</a><a href="about.html">About</a><a href="start.html">Start here</a></nav></div></header>
+<main class="more sub-page">
+<section>
+  <h1>Build your own ground station</h1>
+  <p class="intro">You only listen, you never transmit, and you do not need to understand Viterbi decoding. The software waits for the next pass, records, decodes and sends the frames by itself. satpi.org makes the pictures.</p>
+  <div class="photos">
+   <figure><img src="img/station-v-dipole.webp" alt="Two metal rods forming a V on a small wooden board, clamped to a pole" loading="lazy"><figcaption>Station 85F44 listens with a home-made V-dipole: two rods, a piece of wood and a flexible tripod.</figcaption></figure>
+   <figure><img src="img/station-qfh.webp" alt="Antenna of curved wires twisted around a black tube against a grey sky" loading="lazy"><figcaption>Station 5A791 uses a QFH antenna. The twisted wires match the spin of the radio waves.</figcaption></figure>
+   <figure><img src="img/station-rtl-sdr.webp" alt="Two black RTL-SDR USB receivers in an open hand" loading="lazy"><figcaption>RTL-SDR sticks turn radio into 2.4 million samples per second.</figcaption></figure>
+   <figure><img src="img/station-inside.webp" alt="Raspberry Pi 5 with fan and an RTL-SDR stick plugged in, inside a grey box" loading="lazy"><figcaption>A Raspberry Pi 5 does everything else, in a waterproof case next to the antenna.</figcaption></figure>
+  </div>
+ </section>
+
+ <section id="parts">
+  <h2>The parts</h2>
+  <table class="shop"><thead><tr><th scope="col">Part</th><th scope="col">What to look for</th><th scope="col">Where</th></tr></thead><tbody>
+<tr><th scope="row">Raspberry Pi 5</th><td>Receives and decodes at the same time. 2 GB of memory are enough</td><td><a href="https://www.amazon.de/s?k=Raspberry+Pi+5+2GB" target="_blank" rel="noopener">Amazon</a><br><a href="https://www.aliexpress.com/w/wholesale-raspberry-pi-5-2gb.html" target="_blank" rel="noopener">AliExpress</a></td></tr>
+<tr><th scope="row">Cooler with fan</th><td>The Active Cooler made for the Raspberry Pi 5, heat sink and fan in one. In a closed case it needs it. Many PoE HATs bring their own fan</td><td><a href="https://www.amazon.de/s?k=Raspberry+Pi+5+Active+Cooler" target="_blank" rel="noopener">Amazon</a><br><a href="https://www.aliexpress.com/w/wholesale-raspberry-pi-5-active-cooler.html" target="_blank" rel="noopener">AliExpress</a></td></tr>
+<tr><th scope="row">RTC battery</th><td>Optional. Keeps the clock of the Raspberry Pi 5 running during a power cut. Take the original one, a rechargeable ML-2020 with plug</td><td><a href="https://www.amazon.de/s?k=Raspberry+Pi+5+RTC+Battery+ML2020" target="_blank" rel="noopener">Amazon</a><br><a href="https://www.aliexpress.com/w/wholesale-raspberry-pi-5-rtc-battery.html" target="_blank" rel="noopener">AliExpress</a></td></tr>
+<tr><th scope="row">SD card</th><td>16 GB or more, a known brand</td><td><a href="https://www.amazon.de/s?k=microSD+32GB+A1" target="_blank" rel="noopener">Amazon</a><br><a href="https://www.aliexpress.com/w/wholesale-microsd-32gb-a1.html" target="_blank" rel="noopener">AliExpress</a></td></tr>
+<tr><th scope="row">RTL-SDR stick</th><td>The radio receiver for the USB port. Almost any with the RTL2832U chip works. I recommend the V4 of the brand RTL-SDR Blog, here as a set with a telescopic dipole</td><td><a href="https://www.amazon.de/dp/B0CD7558GT" target="_blank" rel="noopener">Amazon</a><br><a href="https://www.aliexpress.com/store/1101427871" target="_blank" rel="noopener">AliExpress</a> (shop of the maker)</td></tr>
+<tr><th scope="row">Antenna: V-dipole</th><td>The best place to start. Two rods of about 53 cm, a quarter wavelength, 120° apart and level with the ground. It is in the set above. Or take this board and pull the rods out to 53 cm</td><td><a href="https://www.amazon.de/dp/B0DTGPMZS8" target="_blank" rel="noopener">Amazon</a><br><a href="https://www.aliexpress.com/w/wholesale-v-dipole-antenna-137mhz-sma.html" target="_blank" rel="noopener">AliExpress</a></td></tr>
+<tr><th scope="row">or Antenna: QFH</th><td>The step up. Its twisted wires match the spin of the radio waves, so it hears equally well in all directions and keeps the satellite longer near the horizon. About 1 m high. Ready-made ones are expensive, many people build their own. The Diamond KE-137 has a PL socket, so you need an adapter from PL to SMA</td><td><a href="https://www.wimo.com/en/antennas/receive-antennas/ke-137" target="_blank" rel="noopener">WiMo</a><br><a href="https://www.aliexpress.com/w/wholesale-qfh-antenna-137mhz.html" target="_blank" rel="noopener">AliExpress</a><br><a href="https://hackaday.io/project/205503-qfh-antenna-for-vhf-satellite-downlink" target="_blank" rel="noopener">Build it</a></td></tr>
+<tr><th scope="row">LNA with filter</th><td>Optional, try without it first. LNA means low-noise amplifier. Take one with a filter for 137 MHz, it keeps strong neighbors such as FM radio out. I use a SAWbird+ NOAA</td><td><a href="https://www.amazon.de/dp/B07TWPR871" target="_blank" rel="noopener">Amazon</a><br><a href="https://www.aliexpress.com/w/wholesale-137mhz-lna-saw-filter.html" target="_blank" rel="noopener">AliExpress</a></td></tr>
+<tr><th scope="row">Antenna cable</th><td>SMA on both ends, as short as possible</td><td><a href="https://www.amazon.de/s?k=SMA+Kabel+RG58+Stecker+Stecker" target="_blank" rel="noopener">Amazon</a><br><a href="https://www.aliexpress.com/w/wholesale-sma-male-to-male-cable-rg58.html" target="_blank" rel="noopener">AliExpress</a></td></tr>
+<tr><th scope="row">Waterproof case</th><td>IP66, about 22 × 17 × 11 cm, with sealed cable entries. Raspberry Pi, stick, LNA, power supply and the plug fit in</td><td><a href="https://www.amazon.de/dp/B0DNSW4X1D" target="_blank" rel="noopener">Amazon</a><br><a href="https://www.aliexpress.com/w/wholesale-ip66-waterproof-junction-box-220x170x110.html" target="_blank" rel="noopener">AliExpress</a></td></tr>
+<tr><th scope="row">Power supply</th><td>The 27 W supply made for the Raspberry Pi 5</td><td><a href="https://www.amazon.de/dp/B0CM46P7MC" target="_blank" rel="noopener">Amazon</a></td></tr>
+<tr><th scope="row">Outdoor power cable</th><td>Rubber cable H07RN-F, IP44. This one has a European plug (Schuko)</td><td><a href="https://www.amazon.de/dp/B08394CLJ8" target="_blank" rel="noopener">Amazon</a></td></tr>
+<tr><th scope="row">or Power over Ethernet</th><td>PoE HAT for the Raspberry Pi 5 and a PoE switch or injector. Replaces power supply and power cable: one cable brings power and network to the antenna. Another advantage: no noisy power supply close to your antenna and its cable</td><td><a href="https://www.amazon.de/s?k=PoE+HAT+Raspberry+Pi+5" target="_blank" rel="noopener">Amazon</a><br><a href="https://www.aliexpress.com/w/wholesale-poe-hat-raspberry-pi-5.html" target="_blank" rel="noopener">AliExpress</a></td></tr>
+<tr><th scope="row">Network</th><td>WLAN or LAN, both work. Only the frames travel, about 5 MB for a good pass</td><td></td></tr>
+</tbody></table>
+  <p class="small">The links are examples or searches, and I earn nothing with them. The Amazon links go to amazon.de, other countries have the same parts. Buy the two mains parts from a shop in your country, with the right plug and a test mark.</p>
+ </section>
+
+ <section class="duo" id="cost">
+  <h2>What it costs</h2>
+  <div class="text">
+   <p class="price">About 170 to 215 EUR<br>180 to 230 USD</p>
+   <p>That is everything new with a V-dipole, at the end of 2026: around 75 EUR / 80 USD for the Raspberry Pi 5 with 2 GB, 52 EUR / 55 USD for the stick with the dipole set, the rest for waterproof case, power supply, SD card and cables. LNA and RTC battery come on top, and a ready-made QFH costs about 260 EUR / 275 USD. satpi itself is free.</p>
+  </div>
+ </section>
+
+ <section class="duo" id="heat">
+  <h2>If you live where it is hot</h2>
+  <div class="text">
+   <p>A waterproof case keeps the rain out, and the heat in. In a warm climate, and everywhere in direct sun, cooling can become the real problem: a Raspberry Pi 5 slows itself down when its chip gets hotter than about 80 °C.</p>
+   <p>Then a mounting that is protected from rain but open to the air is the better choice: in the shade, under a roof or the eaves, in a case with ventilation holes at the bottom and a fine mesh against insects. This is only for low voltage, so use Power over Ethernet or leave the power supply indoors. Mains voltage always belongs in the closed waterproof case.</p>
+   <p><code>vcgencmd measure_temp</code> shows how warm your Raspberry Pi is.</p>
+  </div>
+ </section>
+
+ <section class="duo end">
+  <h2>Got everything?</h2>
+  <div class="text"><p>The guide takes you from here to your first frames on satpi.org: put up the antenna, prepare the SD card, install satpi.</p>
+   <div class="acts"><a class="btn" href="start.html">Start here</a></div></div>
+ </section>
+</main>
+<footer><div><p>satpi is a private, non-commercial project by Andreas Horvath, Switzerland: <a href="mailto:info@andreas-horvath.ch">info@andreas-horvath.ch</a>. It has no connection with the operators of the METEOR-M satellites. Do not rely on these pictures for your safety.</p><p>73 and clear skies. Or cloudy ones, they look better from above.</p></div></footer>
+</body>
+</html>
