@@ -136,7 +136,7 @@ function passes(lat,lon){
 function list(){
  var b=$("rows"),n=passes(home[0],home[1]);b.textContent="";
  n.forEach(function(p){var tr=document.createElement("tr"),d=new Date(p.a);
-  [p.n.slice(9),d.toLocaleDateString("en-GB",{weekday:"short"})+" "+d.toLocaleTimeString("en-GB"),Math.round(p.e)+"\u00b0",Math.round((p.b-p.a)/6e4)+" min"]
+  [p.n,d.toLocaleDateString("en-GB",{weekday:"short"})+" "+d.toLocaleTimeString("en-GB"),Math.round(p.e)+"\u00b0",Math.round((p.b-p.a)/6e4)+" min"]
   .forEach(function(x){var td=document.createElement("td");td.textContent=x;tr.appendChild(td)});b.appendChild(tr)});
  $("none").hidden=n.length>0
 }

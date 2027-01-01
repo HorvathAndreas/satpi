@@ -560,7 +560,7 @@ def command_noise(config: Config) -> int:
         try:
             for level, clipped in measure.noise_levels(radio.stdout, SAMPLE_RATE):
                 lowest, highest = min(level, lowest or level), max(level, highest or level)
-                bar = "█" * max(1, min(40, round(level + 60)))
+                bar = "█" * max(1, min(40, round(0.8 * (level + 50))))
                 text = (f"  {level:6.1f} dB  {bar:<40}  lowest {lowest:.1f}, highest {highest:.1f}"
                         + (paint("31", "  OVERLOAD, lower the gain") if clipped > 0.01 else ""))
                 print(f"\r\033[K{text}" if COLOR else text, end="" if COLOR else "\n", flush=True)
