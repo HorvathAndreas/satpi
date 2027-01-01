@@ -51,3 +51,13 @@ gets it rounded to about 10 km.
 Until December 2026 satpi was a complete station with its own picture processing,
 SatDump, Dropbox upload and measuring tools. That version is still available as
 tag `v1`.
+
+## License
+
+Copyright © 2026–2027 Andreas Horvath
+
+satpi is free software: you can use, change and share it under the terms of the
+[GNU General Public License version 3](LICENSE). It comes without any
+warranty. If you pass on a changed version, its source code has to be open as well.
+
+Some decoder parameters follow meteor_decode, see [station/src/LICENSE](station/src/LICENSE).
