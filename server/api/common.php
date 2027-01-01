@@ -21,7 +21,7 @@ function refuse(int $status, string $message): never {
 function station(): array {
     $id = $_SERVER['HTTP_X_SATPI_STATION'] ?? '';
     $key = $_SERVER['HTTP_X_SATPI_KEY'] ?? '';
-    if (!preg_match('/\A[A-Z]{2}-\d{3}\z/', $id)) refuse(401, 'The station ID is missing or wrong, it looks like CH-001');
+    if (!preg_match('/\A[0-9A-F]{5}\z/', $id)) refuse(401, 'The station ID is missing or wrong, it looks like 5A791');
     $text = @file_get_contents(DATA . "/stations/$id.json");
     $record = $text === false ? null : json_decode($text, true);
     // The same answer for an unknown ID and a wrong key

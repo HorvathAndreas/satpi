@@ -497,8 +497,8 @@ def command_setup() -> int:
         raise Problem("no RTL-SDR found. Plug it in and run satpi setup again")
 
     def station_id(text: str) -> str:
-        if not re.fullmatch(r"[A-Z]{2}-\d{3}", text.upper()):
-            raise ValueError("an ID looks like CH-001. Ask for yours on https://satpi.org/start.html")
+        if not re.fullmatch("[0-9A-F]{5}", text.upper()):
+            raise ValueError("an ID has five characters and looks like 5A791. Ask for yours on https://satpi.org/start.html")
         return text.upper()
 
     def secret(text: str) -> str:

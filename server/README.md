@@ -23,9 +23,9 @@ The worker runs with low priority, one at a time. Its log is `ROOT/data/worker.l
 ## Station IDs
 
     cd ROOT/satpi
-    venv/bin/python -m satpi_server.admin add CH "Name" mail@example.org
+    venv/bin/python -m satpi_server.admin add "Name" mail@example.org
     venv/bin/python -m satpi_server.admin list
-    venv/bin/python -m satpi_server.admin block CH-001
+    venv/bin/python -m satpi_server.admin block 5A791
 
 The key is shown once. The server only stores its hash.
 

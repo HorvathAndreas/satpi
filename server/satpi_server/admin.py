@@ -1,12 +1,13 @@
 """satpi server: give out station IDs
 
-  python -m satpi_server.admin add CH "Name of the owner" mail@example.org
+  python -m satpi_server.admin add "Name of the owner" mail@example.org
   python -m satpi_server.admin list
-  python -m satpi_server.admin new-key CH-001
-  python -m satpi_server.admin block CH-001
-  python -m satpi_server.admin unblock CH-001
+  python -m satpi_server.admin new-key 5A791
+  python -m satpi_server.admin block 5A791
+  python -m satpi_server.admin unblock 5A791
 
-An ID consists of the country and a running number. It stays the same for good.
+An ID has five hexadecimal digits, drawn at random. It says nothing about owner or
+place and stays the same for good, also if the station moves.
 The key is shown only once, the server keeps nothing but its hash.
 """
 
@@ -27,27 +28,37 @@ def new_key() -> tuple[str, str]:
     return key, hashlib.sha256(key.encode()).hexdigest()
 
 
-def country(text: str) -> str:
-    if not re.fullmatch("[A-Za-z]{2}", text):
-        raise argparse.ArgumentTypeError("the country needs two letters, e.g. CH")
+def station_id(text: str) -> str:
+    if not re.fullmatch("[0-9A-Fa-f]{5}", text):
+        raise argparse.ArgumentTypeError("an ID has five hexadecimal digits, e.g. 5A791")
     return text.upper()
+
+
+def free_id() -> str:
+    while True:
+        station = f"{secrets.randbelow(16 ** 5):05X}"
+        # With a letter in it, nobody takes the ID for a number
+        if not station.isdigit() and not (STATIONS / f"{station}.json").exists():
+            return station
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(prog="satpi_server.admin", description="Give out station IDs")
     commands = parser.add_subparsers(dest="command", required=True)
     add = commands.add_parser("add", help="new station")
-    add.add_argument("country", type=country)
     add.add_argument("owner")
     add.add_argument("mail")
+    add.add_argument("--id", type=station_id, help="use this ID instead of a random one")
     commands.add_parser("list", help="all stations")
     for name, text in (("new-key", "replace a lost key"), ("block", "refuse uploads"), ("unblock", "accept uploads again")):
-        commands.add_parser(name, help=text).add_argument("station")
+        commands.add_parser(name, help=text).add_argument("station", type=station_id)
     args = parser.parse_args()
 
     if args.command == "add":
-        taken = [int(p.stem[3:]) for p in STATIONS.glob(f"{args.country}-*.json")]
-        station = f"{args.country}-{max(taken, default=0) + 1:03d}"
+        station = args.id or free_id()
+        if (STATIONS / f"{station}.json").exists():
+            print(f"Error: {station} is already taken")
+            return 1
         key, digest = new_key()
         write_json(STATIONS / f"{station}.json", {
             "id": station, "key_sha256": digest, "owner": args.owner, "mail": args.mail,
@@ -60,7 +71,7 @@ def main() -> int:
             print(f"{s['id']}  {'active ' if s['active'] else 'blocked'}  {stats.get('frames', 0):>9} frames  "
                   f"last {stats.get('last', '-'):<20}  {s['owner']} <{s['mail']}>")
         return 0
-    path = STATIONS / f"{args.station.upper()}.json"
+    path = STATIONS / f"{args.station}.json"
     station = read_json(path)
     if station is None:
         print(f"Error: there is no station {args.station}")
