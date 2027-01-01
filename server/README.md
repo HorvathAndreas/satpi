@@ -25,6 +25,9 @@ upload. Before the first `update.sh /` put there
 
 Then `python.sh` installs a separate Python into `satpi/`. ROOT is `/` in the tasks.
 
+The photo of me and the video (`andreas.webp`, `how-it-all-started.*`) are not in this
+repository. They are only in `ROOT/httpdocs/img`.
+
 ## Scheduled tasks
 
 | When | Command |
