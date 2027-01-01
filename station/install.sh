@@ -16,7 +16,8 @@ sudo apt-get install -y git g++ make pkg-config librtlsdr-dev rtl-sdr python3-sg
 
 step "2/4  satpi"
 if [[ -d $dir/.git ]]; then git -C "$dir" pull --ff-only
-else git clone --depth 1 https://github.com/HorvathAndreas/satpi "$dir"; fi
+else git clone --depth 1 --filter=blob:none --sparse https://github.com/HorvathAndreas/satpi "$dir"; fi
+git -C "$dir" sparse-checkout set station       # without the files of the web site
 make -C "$dir/station/src"
 sudo ln -sf "$dir/station/satpi" /usr/local/bin/satpi
 
