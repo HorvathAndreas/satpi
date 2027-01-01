@@ -1,0 +1,4 @@
+# Browsers and Cloudflare ask every time whether the file has changed
+<FilesMatch "\.(html|css|js|json)$">
+  Header set Cache-Control "no-cache"
+</FilesMatch>
