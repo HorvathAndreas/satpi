@@ -201,3 +201,4 @@ figure{margin:0}.wide{margin-top:2.5rem}.wide img,.split img{display:block;width
 .cmds th[scope=row]{width:20rem}
 @media (max-width:60rem){.cards.three{grid-template-columns:1fr 1fr}.flow{grid-template-columns:1fr}.flow li+li::before{left:50%;top:-1.35rem;transform:translateX(-50%) rotate(135deg)}}
 @media (max-width:34rem){.cards.three{grid-template-columns:1fr}.cmds thead{display:none}.cmds tr{display:block;border-top:1px solid #2a3f74;padding:.7rem 0}.cmds th[scope=row],.cmds td{display:block;width:auto;border:0;padding:.1rem 0}}
+.text .small{color:var(--haze)}

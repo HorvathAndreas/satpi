@@ -1,0 +1,64 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Privacy on satpi.org</title>
+<meta name="description" content="What satpi.org knows about visitors and station owners, in plain words.">
+<link rel="canonical" href="https://satpi.org/privacy.html">
+<link rel="icon" href="favicon.ico">
+<meta property="og:title" content="Privacy on satpi.org">
+<meta property="og:description" content="What satpi.org knows about visitors and station owners, in plain words.">
+<meta property="og:image" content="https://satpi.org/img/og.jpg">
+<meta property="og:url" content="https://satpi.org/privacy.html">
+<meta property="og:type" content="website">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="stylesheet" href="style.css?v=0">
+</head>
+<body>
+<header class="bar-top"><div class="top"><a class="name" href="./">satpi</a><nav aria-label="Pages"><a href="./">Pictures</a><a href="map.html">Live map</a><a href="how.html">How it works</a><a href="satellites.html">The satellites</a><a href="hardware.html">Hardware</a><a href="software.html">Software</a><a href="about.html">About</a><a href="start.html">Start here</a></nav></div></header>
+<main class="more sub-page">
+<section>
+  <h1>Privacy</h1>
+  <p class="intro">In short: no ads, no cookies from me, no accounts, and nothing is sold. This page says what satpi.org does know, and why.</p>
+ </section>
+
+ <section class="duo">
+  <h2>If you only visit</h2>
+  <div class="text">
+   <p><b>Delivering the pages.</b> satpi.org runs on my own rented server, behind the network of Cloudflare, which speeds it up and keeps attacks away. As with every website, both see your IP address, your browser and the page you ask for, and note them in log files. I only look into them to find errors and attacks.</p>
+   <p><b>Counting visitors.</b> Cloudflare Web Analytics tells me how many people come, from which country and from which website, and which pages they read. According to Cloudflare it uses no cookies and does not follow individual people. A content blocker in your browser switches it off, and satpi.org works just the same.</p>
+   <p><b>Your location on the live map.</b> It stays in your browser. The passes are calculated there, and nothing is sent to me.</p>
+   <p><b>The part of the world you choose</b> under “Latest passes” is remembered in your browser only.</p>
+   <p>Fonts, maps and the video come from satpi.org itself, not from other companies. Links to shops, GitHub or Wikipedia take you to their sites, with their own rules.</p>
+  </div>
+ </section>
+
+ <section class="duo">
+  <h2>If you run a station</h2>
+  <div class="text">
+   <p><b>Everybody can see:</b> the station ID, the antenna, the position rounded to about 10 km, which frames your station received, how many in total, and when the last ones arrived.</p>
+   <p><b>Only I can see:</b> your name and mail address, if you entered them. Both are optional. I use them to reach you when something is wrong with your station, and for nothing else. I also see signal strength, gain and software version of your uploads, and the public key of your station.</p>
+   <p><b>Nobody sees:</b> your exact position and the private key. They never leave your Raspberry Pi.</p>
+   <p>To stop somebody from registering thousands of stations, satpi.org counts registrations per IP address. For that it keeps a scrambled form of the address, until the next day.</p>
+   <p>The data of a station stay as long as the station takes part. The frames are deleted after about 30 days, the pictures made from them stay.</p>
+  </div>
+ </section>
+
+ <section class="duo">
+  <h2>If you write to me</h2>
+  <div class="text"><p>I keep your mail as long as I need it to answer you, and do not pass it on.</p></div>
+ </section>
+
+ <section class="duo">
+  <h2>Your rights, and who is responsible</h2>
+  <div class="text">
+   <p>You can ask me at any time what I have stored about you, and have it corrected or deleted. If you want to leave, I delete your name, mail address, key and position. Pictures your frames are part of stay online. You can also complain to the data protection authority of your country.</p>
+   <p>Responsible is Andreas Horvath, Switzerland, <a href="mailto:info@andreas-horvath.ch?subject=satpi%20privacy">info@andreas-horvath.ch</a>.</p>
+   <p class="small">Last changed on 1 January 2027.</p>
+  </div>
+ </section>
+</main>
+<footer><div><p>satpi is a private, non-commercial project by Andreas Horvath, Switzerland: <a href="mailto:info@andreas-horvath.ch">info@andreas-horvath.ch</a>. It has no connection with the operators of the METEOR-M satellites. Do not rely on these pictures for your safety.</p><p>73 and clear skies. Or cloudy ones, they look better from above.</p><p><a href="privacy.html">Privacy</a></p></div></footer>
+</body>
+</html>
