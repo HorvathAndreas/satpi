@@ -171,5 +171,5 @@ def time_range(all_packets: List[bytes]) -> Optional[Tuple[datetime, datetime]]:
     stamps = np.array(sorted({p.stamp for p in map(place_of, all_packets) if p}))
     if not len(stamps):
         return None
-    stamps = stamps[np.abs(stamps - np.median(stamps)) < 1.5e9]     # single wrong stamps
+    stamps = stamps[np.abs(stamps - stamps[len(stamps) // 2]) < 1.5e9]     # single wrong stamps
     return tuple(EPOCH + timedelta(microseconds=int(s)) for s in (stamps[0], stamps[-1]))

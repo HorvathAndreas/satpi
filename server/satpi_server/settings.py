@@ -18,6 +18,7 @@ STATIONS = DATA / "stations"        # one file per station: key (hash), owner
 STATS = DATA / "stats"              # one file per station: counters, last upload
 INCOMING = DATA / "incoming"        # written by httpdocs/api/upload.php
 REJECTED = DATA / "rejected"
+UNPLACED = DATA / "unplaced"        # correct frames, but the clock of the satellite was wrong
 PASSES = DATA / "passes"            # <pass>/<station>.cadu and pass.json
 PUBLIC_PASSES = WWW / "passes"      # <pass>/*.webp, *.jpg and pass.json
 PUBLIC_DATA = WWW / "data"

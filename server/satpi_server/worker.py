@@ -27,12 +27,13 @@ from . import render
 from .files import read_json, write_json
 from .geo_map import GeoMap, MapError
 from .regions import region
-from .settings import DATA, INCOMING, ORBIT, PASSES, PUBLIC_DATA, PUBLIC_PASSES, REJECTED, STATIONS, STATS
+from .settings import DATA, INCOMING, ORBIT, PASSES, PUBLIC_DATA, PUBLIC_PASSES, REJECTED, STATIONS, STATS, UNPLACED
 
 QUIET_SECONDS = int(os.environ.get("SATPI_QUIET_SECONDS", 60))              # render when no further upload arrived for this long
 JOIN = timedelta(seconds=60)    # uploads of the same pass overlap, or nearly so
 LONGEST = timedelta(minutes=25) # a longer strip would need too much memory. One station alone hears 16 minutes at most
 CLOCK_TOLERANCE = timedelta(minutes=5)
+PROMPT = timedelta(minutes=30)  # a station normally uploads a pass within this time
 LATEST = 300                    # passes in the public list
 KEEP_ALL = timedelta(days=30)   # after that only one compressed picture of a pass stays
 KEEP_REJECTED = timedelta(days=7)
@@ -59,6 +60,28 @@ def parse_time(text: str) -> datetime:
 
 
 # --- Uploads -----------------------------------------------------------------
+
+class SatelliteClockError(Exception):
+    """The frames are correct, but the satellite stamped its lines with a wrong time."""
+
+
+def check_clocks(times: Tuple[datetime, datetime], declared: Tuple[datetime, datetime], received: datetime) -> None:
+    """The picture carries the time of the satellite, the upload the time of the station.
+
+    If they differ, the clock of this server tells which one is wrong.
+    """
+    if declared[0] - CLOCK_TOLERANCE <= times[0] and times[1] <= declared[1] + CLOCK_TOLERANCE:
+        return
+
+    def prompt(end: datetime) -> bool:
+        return -CLOCK_TOLERANCE <= received - end <= PROMPT
+
+    if times[1] > received + CLOCK_TOLERANCE or (prompt(declared[1]) and not prompt(times[1])):
+        raise SatelliteClockError(f"the satellite says {iso(times[0])}, the station {iso(declared[0])}")
+    if prompt(times[1]):
+        raise fr.FrameError(f"the picture was taken at {iso(times[0])}, outside of the pass. Is the clock of the station right?")
+    raise fr.FrameError(f"the picture was taken at {iso(times[0])}, outside of the pass. The clock of the satellite or of the station was wrong")
+
 
 def find_passes(satellite: int, start: datetime, end: datetime) -> List[Path]:
     """The passes this upload belongs to, the best match first. It can close the gap between two of them."""
@@ -124,8 +147,17 @@ def take(upload: Dict[str, Any], data: bytes) -> None:
         raise fr.FrameError(f"the frames come from M2-{seen}, not from M2-{satellite}")
     declared = parse_time(upload["start"]), parse_time(upload["end"])
     times = fr.time_range(packets) or declared
-    if times[0] < declared[0] - CLOCK_TOLERANCE or times[1] > declared[1] + CLOCK_TOLERANCE:
-        raise fr.FrameError(f"the picture was taken at {iso(times[0])}, outside of the pass. Is the clock of the station right?")
+    try:
+        check_clocks(times, declared, parse_time(upload["received"]))
+    except SatelliteClockError as e:
+        # Without the time there is no place on the map. The station did its job, so the frames count
+        log.warning("%s: %d frames of M2-%d without a picture, %s", station, len(frames), satellite, e)
+        count(station, upload, len(frames), "the clock of the satellite was wrong, so this pass has no picture. Your station is fine")
+        UNPLACED.mkdir(parents=True, exist_ok=True)
+        name = f"{declared[0]:%Y-%m-%d_%H%M%S}_M2-{satellite}_{station}"
+        (UNPLACED / f"{name}.cadu").write_bytes(data)
+        write_json(UNPLACED / f"{name}.json", upload)
+        return
 
     known = find_passes(satellite, *times)
     if known:
@@ -314,6 +346,9 @@ def save_space() -> None:
         log.info("%d old passes reduced to one picture", done)
     for file in REJECTED.glob("*"):
         if time.time() - file.stat().st_mtime > KEEP_REJECTED.total_seconds():
+            file.unlink()
+    for file in UNPLACED.glob("*"):
+        if time.time() - file.stat().st_mtime > KEEP_ALL.total_seconds():
             file.unlink()
 
 
