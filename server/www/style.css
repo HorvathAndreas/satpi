@@ -34,10 +34,6 @@ label input:focus-visible+span{outline:3px solid var(--coast);outline-offset:2px
 .say{margin-top:1rem;max-width:30rem;min-height:4.7em;color:#dfe6f3}
 .bar{display:flex;height:.9rem;max-width:30rem;gap:2px;margin-top:.5rem}
 .bar i{display:block}
-.key{list-style:none;margin:.7rem 0 0;padding:0;max-width:30rem;font-size:1rem;line-height:1.5}
-.key li{display:flex;align-items:center;gap:.6rem}
-.key i{width:.8rem;height:.8rem;flex:none}
-.key b{margin-left:auto;font-weight:600;font-variant-numeric:tabular-nums}
 
 .swath{margin:0;position:relative;align-self:start}
 .stack{position:relative;display:block;aspect-ratio:var(--shape,1400/2505);background:var(--sea)}
@@ -107,7 +103,7 @@ footer p{max-width:40em}
  fieldset{margin-top:.6rem;max-width:none}
  label span{padding:.55rem .7rem;font-size:1rem}
  .say{font-size:1rem;margin-top:.6rem;min-height:3.1em;max-width:none}
- .bar,.key{display:none}
+ .bar{display:none}
  .swath figcaption{padding-left:1.25rem}
  .next,.duo,.world{grid-template-columns:1fr}
  .photos{grid-template-columns:1fr 1fr}
@@ -202,3 +198,9 @@ figure{margin:0}.wide{margin-top:2.5rem}.wide img,.split img{display:block;width
 @media (max-width:60rem){.cards.three{grid-template-columns:1fr 1fr}.flow{grid-template-columns:1fr}.flow li+li::before{left:50%;top:-1.35rem;transform:translateX(-50%) rotate(135deg)}}
 @media (max-width:34rem){.cards.three{grid-template-columns:1fr}.cmds thead{display:none}.cmds tr{display:block;border-top:1px solid #2a3f74;padding:.7rem 0}.cmds th[scope=row],.cmds td{display:block;width:auto;border:0;padding:.1rem 0}}
 .text .small{color:var(--haze)}
+.stations{grid-template-columns:1fr;max-height:15.4rem;overflow-y:auto;overscroll-behavior:contain;margin-top:.6rem;scrollbar-color:#6d80b0 transparent}
+.stations label span{display:flex;align-items:center;gap:.7rem;padding:.45rem .8rem;font-family:"JetBrains Mono",monospace;font-size:.95rem}
+.stations i{display:block}.stations span>i{width:.8rem;height:.8rem;flex:none}
+.stations em{flex:1;height:.35rem;background:var(--pit)}.stations em i{height:100%;background:#b9c5dc}
+.stations input:checked+span em{background:#cfd6e4}.stations input:checked+span em i{background:var(--ink)}
+.stations b{font-weight:600;min-width:3.6em;text-align:right}
