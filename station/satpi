@@ -395,7 +395,7 @@ def record(config: Config, p: Pass) -> None:
     # Rounded to about 10 km: satpi.org never learns the exact position
     report = {"lat": round(config.lat, 1), "lon": round(config.lon, 1), "snr": signal_quality(cadu),
               "gain": config.gain, "antenna": config.antenna, "version": VERSION}
-    say(f"{frames} frames" + (f", signal {report['snr']} dB" if report["snr"] else ", nothing heard"))
+    say(f"{frames} frames" + (f", signal {report['snr']} dB" if report["snr"] is not None else ", nothing heard"))
     Path(f"{cadu}.csv").unlink(missing_ok=True)
     info = {"satellite": p.satellite.number, "start": iso(begin), "end": iso(p.end + MARGIN), "report": report}
     cadu.rename(QUEUE / f"{name}.cadu")
