@@ -1,0 +1,61 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Stations: who hears how much?</title>
+<meta name="description" content="Statistics of every satpi station for the last 30 and 90 days: how much of each METEOR-M pass arrived, by satellite and by height above the horizon.">
+<link rel="canonical" href="https://satpi.org/stations.html">
+<link rel="icon" href="favicon.ico">
+<meta property="og:title" content="Stations: who hears how much?">
+<meta property="og:description" content="Statistics of every satpi station for the last 30 and 90 days: how much of each METEOR-M pass arrived, by satellite and by height above the horizon.">
+<meta property="og:image" content="https://satpi.org/img/og.jpg">
+<meta property="og:url" content="https://satpi.org/stations.html">
+<meta property="og:type" content="website">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="stylesheet" href="style.css?v=0">
+</head>
+<body>
+<header class="bar-top"><div class="top"><a class="name" href="./">satpi</a><nav aria-label="Pages"><a href="./">Pictures</a><a href="daily.html">Daily map</a><a href="map.html">Live map</a><a href="stations.html" aria-current="page">Stations</a><a href="how.html">How it works</a><a href="satellites.html">The satellites</a><a href="hardware.html">Hardware</a><a href="software.html">Software</a><a href="about.html">About</a><a href="start.html">Start here</a></nav></div></header>
+<main class="more sub-page">
+<section>
+  <h1>How much does each station hear?</h1>
+  <p class="intro">A satellite sends about 8.8 frames every second, no matter who is listening. So I can work out how many there were while it was above your horizon, and compare that with what arrived. 100% would be every single one, from horizon to horizon.</p>
+  <div class="pick">
+   <label for="station">Station<select id="station"></select></label>
+   <label for="days">Period<select id="days"><option value="30">Last 30 days</option><option value="90">Last 90 days</option></select></label>
+  </div>
+  <p class="small" id="msg" role="status">Loading the statistics.</p>
+  <dl class="tiles" id="tiles"></dl>
+ </section>
+
+ <section class="duo" id="groups" hidden>
+  <div>
+   <h2>By height</h2>
+   <p class="intro">The higher a satellite climbs, the closer it comes and the fewer trees and roofs are in the way. If the low passes are much weaker than the high ones, look for a place with a better view of the horizon.</p>
+  </div>
+  <div>
+   <table class="bars"><thead><tr><th scope="col">Highest point</th><th scope="col">Average share of all frames</th><th scope="col">Passes heard</th></tr></thead><tbody id="heights"></tbody></table>
+   <h3 class="sub">By satellite</h3>
+   <table class="bars"><thead><tr><th scope="col">Satellite</th><th scope="col">Average share of all frames</th><th scope="col">Passes heard</th></tr></thead><tbody id="satellites"></tbody></table>
+  </div>
+ </section>
+
+ <section id="last" hidden>
+  <h2>The latest passes</h2>
+  <div class="scroll" tabindex="0" role="region" aria-label="The latest passes"><table class="bars"><thead><tr><th scope="col">Time, UTC</th><th scope="col">Satellite</th><th scope="col">Highest</th><th scope="col">Share of all frames</th><th scope="col">Note</th></tr></thead><tbody id="recent"></tbody></table></div>
+ </section>
+
+ <section class="duo">
+  <h2>When it was not your fault</h2>
+  <div class="text">
+   <p>Sometimes a satellite is overhead and sends nothing useful: just the bare radio wave, or frames without a picture. Such a pass does not count against a station. It sends its picture with a wrong date now and then, too. Then the frames count, but I cannot put the picture on a map.</p>
+   <p>satpi only blames the satellite if nobody else got a picture from the same pass.</p>
+   <ul class="faults" id="faults"></ul>
+  </div>
+ </section>
+</main>
+<footer><div><p>satpi is a private, non-commercial project by Andreas Horvath, Switzerland: <a href="mailto:info@andreas-horvath.ch">info@andreas-horvath.ch</a>. It has no connection with the operators of the METEOR-M satellites. Do not rely on these pictures for your safety.</p><p>73 and clear skies. Or cloudy ones, they look better from above.</p><p><a href="privacy.html">Privacy</a></p></div></footer>
+<script src="js/stations.js?v=0"></script>
+</body>
+</html>

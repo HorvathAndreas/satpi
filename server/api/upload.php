@@ -35,6 +35,8 @@ $sent = json_decode($_SERVER['HTTP_X_SATPI_REPORT'] ?? '{}', true);
 $report = [];
 foreach (['lat' => 90, 'lon' => 180, 'snr' => 60, 'gain' => 60] as $name => $limit)
     if (is_numeric($sent[$name] ?? null) && abs($sent[$name]) <= $limit) $report[$name] = round((float)$sent[$name], 1);
+if (is_int($sent['recovered'] ?? null) && $sent['recovered'] > 0 && $sent['recovered'] < 20000) $report['recovered'] = $sent['recovered'];
+if (($sent['carrier'] ?? null) === true) $report['carrier'] = true;
 foreach (['antenna', 'version'] as $name)
     if (is_string($sent[$name] ?? null)) $report[$name] = mb_substr(preg_replace('/[^\p{L}\p{N} .,+()\/-]/u', '', $sent[$name]) ?? '', 0, 40);
 

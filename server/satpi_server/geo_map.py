@@ -171,8 +171,11 @@ class GeoMap:
         return (self._lon.min() - 0.5, self._lon.max() + 0.5,
                 max(self._lat.min() - 0.5, -MAX_LATITUDE), min(self._lat.max() + 0.5, MAX_LATITUDE))
 
-    def pixel_of(self, points: np.ndarray) -> np.ndarray:
-        """Image position (x, y) of points given as lon, lat; NaN if not in view."""
+    def pixel_of(self, points: np.ndarray, beyond: bool = False) -> np.ndarray:
+        """Image position (x, y) of points given as lon, lat; NaN if not in view.
+
+        *beyond*: also positions a little left and right of the image.
+        """
         lon, lat = np.radians(points[:, 0]), np.radians(points[:, 1])
         n = EARTH_A / np.sqrt(1 - EARTH_E2 * np.sin(lat) ** 2)
         ground = np.column_stack((n * np.cos(lat) * np.cos(lon), n * np.cos(lat) * np.sin(lon),
@@ -197,6 +200,9 @@ class GeoMap:
             angle = np.degrees(np.arctan2(across, depth)) - self._alignment.roll
             raw = angle / self._alignment.edge * (RAW_WIDTH / 2) + RAW_WIDTH / 2 - 0.5
             x = np.interp(raw, self._columns, np.arange(self.width), left=np.nan, right=np.nan)
+            if beyond:
+                c, last = self._columns, self.width - 1
+                x = np.where(raw < c[0], (raw - c[0]) / (c[1] - c[0]), np.where(raw > c[-1], last + (raw - c[-1]) / (c[-1] - c[-2]), x))
             y = self._track_lines[i] + u[:, 0] * 16
             visible = crossing[row, i] & (np.linalg.norm(view, axis=1) < 3500) & (depth > 0)
             out[start:start + len(g)] = np.where(visible[:, None], np.column_stack((x, y)), np.nan)

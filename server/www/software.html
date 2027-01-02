@@ -16,7 +16,7 @@
 <link rel="stylesheet" href="style.css?v=0">
 </head>
 <body>
-<header class="bar-top"><div class="top"><a class="name" href="./">satpi</a><nav aria-label="Pages"><a href="./">Pictures</a><a href="map.html">Live map</a><a href="how.html">How it works</a><a href="satellites.html">The satellites</a><a href="hardware.html">Hardware</a><a href="software.html" aria-current="page">Software</a><a href="about.html">About</a><a href="start.html">Start here</a></nav></div></header>
+<header class="bar-top"><div class="top"><a class="name" href="./">satpi</a><nav aria-label="Pages"><a href="./">Pictures</a><a href="daily.html">Daily map</a><a href="map.html">Live map</a><a href="stations.html">Stations</a><a href="how.html">How it works</a><a href="satellites.html">The satellites</a><a href="hardware.html">Hardware</a><a href="software.html" aria-current="page">Software</a><a href="about.html">About</a><a href="start.html">Start here</a></nav></div></header>
 <main class="more sub-page">
 <section>
   <h1>What runs on your Raspberry Pi</h1>
@@ -37,7 +37,8 @@
    <li><h3>All the time</h3><p>From the orbit data and your position <code>satpi</code> calculates when the satellites rise and set, and how high they climb. Your exact position never leaves the Raspberry Pi for that. Then it sleeps until the next pass. There are no timers and no cron jobs, just one service that systemd starts with the computer and restarts if it ever stops.</p></li>
    <li><h3>30 seconds before the satellite rises</h3><p><code>satpi</code> starts the receiver and the decoder and connects them directly. A pass makes more than 4 GB of raw data, but none of it is written to your SD card. Everything is decoded live.</p></li>
    <li><h3>While it flies over</h3><p>The decoder follows the signal and adds one correct frame after the other to a file. Once a second it notes how strong the signal is.</p></li>
-   <li><h3>30 seconds after it has set</h3><p><code>satpi</code> signs the frames with the key of your station and sends them, together with a short report: signal strength, gain, antenna and the position rounded to about 10 km.</p></li>
+   <li><h3>When something is missing: a second try</h3><p>Power supplies and solar inverters make narrow lines in the spectrum, and a strong one can spoil a whole pass. Live, there is no time to do much about it. So the decoder keeps the filtered signal in memory, about 400 MB, never on the SD card. If frames are missing, <code>satpi</code> presses the lines down to the level around them and decodes once more. Every frame that is right now is added. This takes a few minutes and needs about 850 MB of free memory, otherwise it is skipped.</p><p>If there was nothing at all, it looks for the bare radio wave of the satellite. Its frequency has to follow the Doppler curve calculated from the orbit, which nothing on the ground does. Found it? Then the satellite was there and silent, and your station is fine.</p></li>
+   <li><h3>Then</h3><p><code>satpi</code> signs the frames with the key of your station and sends them, together with a short report: signal strength, gain, antenna and the position rounded to about 10 km.</p></li>
    <li><h3>If the internet is down</h3><p>The frames stay in a queue, and <code>satpi</code> tries again at least every 10 minutes. satpi.org accepts them for 7 days and adds them to the finished picture.</p></li>
    <li><h3>A few minutes later</h3><p>satpi.org has checked the signature and every frame, merged them with those of the other stations and made the picture.</p></li>
   </ol>
@@ -66,6 +67,7 @@
 <tr><th scope="row"><code>src/</code></th><td>The source code of the receiver and the decoder, C++</td></tr>
 <tr><th scope="row"><code>bin/</code></th><td>The same two, compiled for your Raspberry Pi</td></tr>
 <tr><th scope="row"><code>measure.py</code></th><td>The calculations behind <code>satpi gain</code> and <code>satpi noise</code></td></tr>
+<tr><th scope="row"><code>second_try.py</code></th><td>Removes interference and decodes a weak pass again</td></tr>
 <tr><th scope="row"><code>config.ini</code></th><td>Your settings: station ID, position, lowest pass worth receiving, antenna, number of the stick, gain and bias-T</td></tr>
 <tr><th scope="row"><code>station.key</code></th><td>The private key of your station. Keep a copy, and never give it away</td></tr>
 <tr><th scope="row"><code>data/orbit.json</code></th><td>The orbit data</td></tr>

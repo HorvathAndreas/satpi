@@ -1,0 +1,49 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Daily map: one day of weather from space</title>
+<meta name="description" content="All METEOR-M passes of a day on one map, by day and by night, and as a time-lapse. Made from the frames of all satpi stations.">
+<link rel="canonical" href="https://satpi.org/daily.html">
+<link rel="icon" href="favicon.ico">
+<meta property="og:title" content="Daily map: one day of weather from space">
+<meta property="og:description" content="All METEOR-M passes of a day on one map, by day and by night, and as a time-lapse. Made from the frames of all satpi stations.">
+<meta property="og:image" content="https://satpi.org/img/og.jpg">
+<meta property="og:url" content="https://satpi.org/daily.html">
+<meta property="og:type" content="website">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="stylesheet" href="style.css?v=0">
+</head>
+<body>
+<header class="bar-top"><div class="top"><a class="name" href="./">satpi</a><nav aria-label="Pages"><a href="./">Pictures</a><a href="daily.html" aria-current="page">Daily map</a><a href="map.html">Live map</a><a href="stations.html">Stations</a><a href="how.html">How it works</a><a href="satellites.html">The satellites</a><a href="hardware.html">Hardware</a><a href="software.html">Software</a><a href="about.html">About</a><a href="start.html">Start here</a></nav></div></header>
+<main class="more sub-page">
+<section>
+  <h1>One day on one map</h1>
+  <p class="intro">Every pass gives a strip. Laid flat on the same map, the strips of a day add up. Where they overlap, the satellite that looked straight down counts most.</p>
+  <div class="pick">
+   <label for="region" id="region-label">Part of the world<select id="region"></select></label>
+   <label for="date">Day, UTC<select id="date"></select></label>
+   <button type="button" id="older">Day before</button><button type="button" id="newer">Day after</button>
+  </div>
+  <fieldset id="kinds"><legend>Choose the kind of map</legend></fieldset>
+  <figure class="day">
+   <a id="open" href="#"><img id="sheet" alt="" hidden></a>
+   <div class="player" id="player" hidden><button type="button" id="play">Play</button><label for="at">Pass<input type="range" id="at" min="0" value="0" step="1"></label><output id="time" for="at"></output></div>
+   <figcaption id="caption" role="status">Loading the latest map.</figcaption>
+  </figure>
+ </section>
+ <section class="duo">
+  <h2>What am I looking at?</h2>
+  <div class="text">
+   <p><b>Daylight</b> shows sunlight reflected by clouds, land and snow. <b>Night</b> is infrared, so it shows temperature: the whiter, the colder, and high clouds are the coldest. A pass is on one of the two, depending on whether the satellite sent visible channels.</p>
+   <p><b>The time-lapse</b> uses infrared for the whole day, because that works with and without the sun. Every step is one pass. The newest strip is clear, the older ones fade.</p>
+   <p>The clouds move between two passes, so they do not always fit together where strips meet. That is the weather, not a mistake. Dark blue means that no station received anything there.</p>
+   <p>The maps stay. The time-lapse is deleted after 30 days, to save space.</p>
+  </div>
+ </section>
+</main>
+<footer><div><p>satpi is a private, non-commercial project by Andreas Horvath, Switzerland: <a href="mailto:info@andreas-horvath.ch">info@andreas-horvath.ch</a>. It has no connection with the operators of the METEOR-M satellites. Do not rely on these pictures for your safety.</p><p>73 and clear skies. Or cloudy ones, they look better from above.</p><p><a href="privacy.html">Privacy</a></p></div></footer>
+<script src="js/daily.js?v=0"></script>
+</body>
+</html>

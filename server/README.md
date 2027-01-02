@@ -55,6 +55,16 @@ picture per pass stays (0.4 MB), for good. If less than 80 GB are free on the di
 older passes shrink earlier. Below 40 GB the server takes no uploads, the stations
 keep them and try again.
 
+One day of maps takes about 0.5 MB per part of the world, plus 1 to 2 MB for the
+time-lapse, which is deleted after 30 days.
+
+## Statistics and daily maps
+
+`statistics.py` keeps the result of every upload for 90 days in `data/history` and
+writes `httpdocs/data/stats/<ID>.json`. `daily.py` lays every pass flat on a map of its
+part of the world and blends the passes of a day into `httpdocs/maps`. Both run at the
+end of the worker. If one of them fails, the log says so and the pictures still appear.
+
 ## What the server trusts
 
 Nothing. Uploads need a valid signature, have a size limit and are never executed. Every

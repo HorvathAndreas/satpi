@@ -23,11 +23,12 @@ import numpy as np
 from PIL import Image
 
 from . import frames as fr
-from . import render
+from . import daily, render
 from .files import read_json, write_json
 from .geo_map import GeoMap, MapError
 from .regions import region
 from .settings import DATA, INCOMING, ORBIT, PASSES, PUBLIC_DATA, PUBLIC_PASSES, REJECTED, STATIONS, STATS, UNPLACED
+from .statistics import note, publish_statistics
 
 QUIET_SECONDS = int(os.environ.get("SATPI_QUIET_SECONDS", 60))              # render when no further upload arrived for this long
 JOIN = timedelta(seconds=60)    # uploads of the same pass overlap, or nearly so
@@ -111,6 +112,8 @@ def add_frames(where: Path, info: Dict[str, Any], station: str, frames: Dict[int
 def absorb(where: Path, info: Dict[str, Any], other: Path) -> None:
     """Two passes turned out to be one: move everything from *other* to *where*."""
     old = read_json(other / "pass.json")
+    for name in daily.regions_of(old):
+        daily.mark(old, name)
     for station, s in old["stations"].items():
         add_frames(where, info, station, fr.parse((other / f"{station}.cadu").read_bytes()), s["report"])
     info["start"], info["end"] = min(info["start"], old["start"]), max(info["end"], old["end"])
@@ -134,12 +137,24 @@ def count(station: str, upload: Dict[str, Any], frames: int, error: str = "") ->
     write_json(path, stats)
 
 
+def remember(station: str, upload: Dict[str, Any], frames: int, correct: int, fault: str = "", pass_id: Optional[str] = None) -> None:
+    """For the statistics. A problem here must not cost a picture."""
+    try:
+        tle = next((s["l1"], s["l2"]) for s in read_json(ORBIT)["satellites"] if s["number"] == upload["satellite"])
+        note(station, upload, tle, frames, correct, fault, pass_id)
+    except Exception:
+        log.exception("%s: the pass is missing in the statistics", station)
+
+
 def take(upload: Dict[str, Any], data: bytes) -> None:
     station, satellite = upload["station"], upload["satellite"]
-    frames = fr.parse(data)
+    frames, correct = fr.read(data)
     if not frames:
-        log.info("%s heard nothing of M2-%d", station, satellite)
+        # Was it the satellite? Either only its bare wave arrived, or correct frames without a picture
+        fault = "empty" if correct else "carrier" if upload["report"].get("carrier") else ""
+        log.info("%s heard %s of M2-%d", station, {"": "nothing", "empty": "only empty frames", "carrier": "only the bare wave"}[fault], satellite)
         count(station, upload, 0)
+        remember(station, upload, 0, correct, fault)
         return
     packets = fr.packets(frames)
     seen = fr.satellite_of(packets)
@@ -152,6 +167,7 @@ def take(upload: Dict[str, Any], data: bytes) -> None:
     except SatelliteClockError as e:
         # Without the time there is no place on the map. The station did its job, so the frames count
         log.warning("%s: %d frames of M2-%d without a picture, %s", station, len(frames), satellite, e)
+        remember(station, upload, len(frames), correct, "clock")
         count(station, upload, len(frames), "the clock of the satellite was wrong, so this pass has no picture. Your station is fine")
         UNPLACED.mkdir(parents=True, exist_ok=True)
         name = f"{declared[0]:%Y-%m-%d_%H%M%S}_M2-{satellite}_{station}"
@@ -179,6 +195,7 @@ def take(upload: Dict[str, Any], data: bytes) -> None:
     for other in known[1:]:
         absorb(where, info, other)
     count(station, upload, len(frames))
+    remember(station, upload, len(frames), correct, pass_id=info["id"])
     log.info("%s: %d frames for %s", station, len(frames), info["id"])
 
 
@@ -270,6 +287,10 @@ def publish(where: Path) -> None:
             shown = valid[::-1, ::-1] if turn else valid
             public["pictures"].append({"name": name, "title": product.title, "width": image.width, "height": image.height,
                                        **save_picture(image, shown, part, name)})
+        try:
+            daily.make_tiles(where, info, geo, source, products)
+        except Exception:
+            log.exception("%s is missing on the map of the day", info["id"])
         if products:
             wanted = render.PRODUCTS[products[0]].channels
             cells = received(packets, channels, wanted)
@@ -284,7 +305,7 @@ def publish(where: Path) -> None:
         final = PUBLIC_PASSES / info["id"]
         shutil.rmtree(final, ignore_errors=True)
         os.rename(part, final)
-    info.update(rendered=time.time(), frames=len(merged), main=public["pictures"][0]["name"] if public["pictures"] else None,
+    info.update(rendered=time.time(), tiles=True, frames=len(merged), main=public["pictures"][0]["name"] if public["pictures"] else None,
                 complete=public.get("complete", 0), version=int(time.time()))
     write_json(where / "pass.json", info)
     log.info("%s: %d frames from %s, %s, %.0f s", info["id"], len(merged), ", ".join(names),
@@ -305,6 +326,17 @@ def render_changed() -> None:
             write_json(path, info)
 
 
+def add_to_maps() -> None:
+    """Passes from before there were maps: make their pictures again, one in every run."""
+    for path in sorted(PASSES.glob("*/pass.json"), reverse=True):
+        info = read_json(path)
+        if info.get("rendered") and not info.get("tiles") and not info.get("small") and info.get("main"):
+            info["changed"] = time.time()
+            info["tiles"] = True
+            write_json(path, info)
+            return
+
+
 # --- Disk space --------------------------------------------------------------
 
 def shrink(where: Path, info: Dict[str, Any]) -> None:
@@ -320,7 +352,7 @@ def shrink(where: Path, info: Dict[str, Any]) -> None:
         for file in public.iterdir():
             if file.name not in keep:
                 file.unlink()
-    for file in where.glob("*.cadu"):
+    for file in (*where.glob("*.cadu"), *where.glob("map_*.png")):
         file.unlink()
     info.update(small=True, version=int(time.time()))
     write_json(where / "pass.json", info)
@@ -390,6 +422,11 @@ def main() -> int:
         except Exception:
             log.exception("The worker stopped")
             return 1
+        for extra in (publish_statistics, daily.update_maps, add_to_maps):
+            try:                                        # the pictures come first, these may fail
+                extra()
+            except Exception:
+                log.exception("%s stopped", extra.__name__)
     return 0
 
 

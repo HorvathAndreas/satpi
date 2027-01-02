@@ -2,6 +2,7 @@
 <urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
   <url><loc>https://satpi.org/</loc></url>
   <url><loc>https://satpi.org/about.html</loc></url>
+  <url><loc>https://satpi.org/daily.html</loc></url>
   <url><loc>https://satpi.org/hardware.html</loc></url>
   <url><loc>https://satpi.org/how.html</loc></url>
   <url><loc>https://satpi.org/map.html</loc></url>
@@ -9,4 +10,5 @@
   <url><loc>https://satpi.org/satellites.html</loc></url>
   <url><loc>https://satpi.org/software.html</loc></url>
   <url><loc>https://satpi.org/start.html</loc></url>
+  <url><loc>https://satpi.org/stations.html</loc></url>
 </urlset>

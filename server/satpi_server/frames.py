@@ -63,21 +63,29 @@ def parity_ok(frames: np.ndarray) -> np.ndarray:
     return ok
 
 
-def parse(data: bytes) -> Frames:
-    """Return the correct imager frames of an uploaded file."""
+def read(data: bytes) -> Tuple[Frames, int]:
+    """Return the correct imager frames of an uploaded file, and the number of all correct frames."""
     if len(data) % FRAME_BYTES:
         raise FrameError(f"the size is not a multiple of {FRAME_BYTES} bytes")
     if not data:
-        return {}
+        return {}, 0
     table = np.frombuffer(data, np.uint8).reshape(-1, FRAME_BYTES)
     if not (table[:, :4] == np.frombuffer(SYNC, np.uint8)).all():
         raise FrameError("this is not a CADU file: a sync marker is missing")
-    table = table[(table[:, 4] >> 6 == 1) & (table[:, 5] & 63 == IMAGER_CHANNEL)]
+    table = table[table[:, 4] >> 6 == 1]
     good: List[np.ndarray] = [table[:0]]
     for start in range(0, len(table), 1000):
         part = table[start:start + 1000]
         good.append(part[parity_ok(part)])
-    return {int.from_bytes(row[6:9].tobytes(), "big"): row.tobytes() for row in np.concatenate(good)}
+    rows = np.concatenate(good)
+    correct = len(np.unique(rows[:, 5:9], axis=0)) if len(rows) else 0      # channel and number
+    pictures = rows[rows[:, 5] & 63 == IMAGER_CHANNEL]
+    return {int.from_bytes(row[6:9].tobytes(), "big"): row.tobytes() for row in pictures}, correct
+
+
+def parse(data: bytes) -> Frames:
+    """Return the correct imager frames of a file."""
+    return read(data)[0]
 
 
 def in_order(numbers: Iterable[int]) -> List[int]:
